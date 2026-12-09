@@ -351,9 +351,19 @@ public class ResponsesResponseParser {
                         : 0.0;
         int inputTokens = usage.getInputTokens() != null ? usage.getInputTokens() : 0;
         int outputTokens = usage.getOutputTokens() != null ? usage.getOutputTokens() : 0;
+        // 缓存命中 / 写入量是 input_tokens 的子集，缺失时按 0 处理（调用方据此按全价计费）。
+        ResponsesUsage.InputTokensDetails details = usage.getInputTokensDetails();
+        int cachedTokens =
+                details != null && details.getCachedTokens() != null ? details.getCachedTokens() : 0;
+        int cacheWriteTokens =
+                details != null && details.getCacheWriteTokens() != null
+                        ? details.getCacheWriteTokens()
+                        : 0;
         return ChatUsage.builder()
                 .inputTokens(inputTokens)
                 .outputTokens(outputTokens)
+                .cachedTokens(cachedTokens)
+                .cacheCreationTokens(cacheWriteTokens)
                 .time(elapsed)
                 .build();
     }
