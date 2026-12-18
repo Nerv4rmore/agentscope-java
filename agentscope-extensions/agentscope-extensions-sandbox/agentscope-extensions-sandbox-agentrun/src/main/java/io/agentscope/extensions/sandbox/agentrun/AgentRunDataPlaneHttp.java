@@ -54,6 +54,9 @@ final class AgentRunDataPlaneHttp {
      */
     private static final int EXEC_CALL_TIMEOUT_SECONDS = GATEWAY_EXEC_TIMEOUT_CAP_SECONDS + 15;
 
+    /** AgentRun 数据面响应的信封字段名，真实接口会把业务内容包在该字段内。 */
+    private static final String DATA_ENVELOPE_FIELD = "data";
+
     private final OkHttpClient http;
 
     /** {@link #http} with a bounded {@code callTimeout}, used only for command execution. */
@@ -367,7 +370,7 @@ final class AgentRunDataPlaneHttp {
             return direct;
         }
         // 2) 包在 data 字段里的状态字段（AgentRun 数据面标准响应包装）
-        JsonNode data = s.get("data");
+        JsonNode data = s.get(DATA_ENVELOPE_FIELD);
         if (data != null) {
             return readStatusField(data);
         }
@@ -460,6 +463,20 @@ final class AgentRunDataPlaneHttp {
         return key;
     }
 
+    /** Data-plane HTTP error carrying the upstream HTTP status code. */
+    static final class DataPlaneHttpException extends SandboxException.SandboxRuntimeException {
+        private final int statusCode;
+
+        DataPlaneHttpException(int statusCode, String message) {
+            super(SandboxErrorCode.WORKSPACE_START_ERROR, message);
+            this.statusCode = statusCode;
+        }
+
+        int statusCode() {
+            return statusCode;
+        }
+    }
+
     private JsonNode postJson(String url, ObjectNode body) throws IOException {
         return postJson(http, url, body);
     }
@@ -470,8 +487,8 @@ final class AgentRunDataPlaneHttp {
         try (Response res = client.newCall(req).execute()) {
             String text = res.body() != null ? res.body().string() : "";
             if (!res.isSuccessful()) {
-                throw new SandboxException.SandboxRuntimeException(
-                        SandboxErrorCode.WORKSPACE_START_ERROR,
+                throw new DataPlaneHttpException(
+                        res.code(),
                         "AgentRun HTTP " + res.code() + " " + res.message() + ": " + text);
             }
             if (text.isBlank()) {
@@ -486,8 +503,8 @@ final class AgentRunDataPlaneHttp {
         try (Response res = http.newCall(req).execute()) {
             String text = res.body() != null ? res.body().string() : "";
             if (!res.isSuccessful()) {
-                throw new SandboxException.SandboxRuntimeException(
-                        SandboxErrorCode.WORKSPACE_START_ERROR,
+                throw new DataPlaneHttpException(
+                        res.code(),
                         "AgentRun HTTP " + res.code() + " " + res.message() + ": " + text);
             }
             return json.readTree(text);

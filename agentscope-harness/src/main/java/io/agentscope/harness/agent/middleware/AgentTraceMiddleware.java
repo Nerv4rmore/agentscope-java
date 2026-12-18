@@ -308,6 +308,11 @@ public class AgentTraceMiddleware implements HarnessRuntimeMiddleware {
         }
     }
 
+    /**
+     * Resolves the model name serving this call — the model pinned on the {@link RuntimeContext}
+     * when set, else the agent's identity resolution or build-time default — so traces attribute
+     * the model actually executing the run.
+     */
     private static String truncate(String s, int max) {
         if (s == null || s.isEmpty()) {
             return "<empty>";

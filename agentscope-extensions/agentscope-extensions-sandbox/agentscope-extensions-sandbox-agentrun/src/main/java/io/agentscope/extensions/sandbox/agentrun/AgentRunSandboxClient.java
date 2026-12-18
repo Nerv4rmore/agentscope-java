@@ -18,13 +18,18 @@ package io.agentscope.extensions.sandbox.agentrun;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.harness.agent.sandbox.Sandbox;
 import io.agentscope.harness.agent.sandbox.SandboxClient;
+import io.agentscope.harness.agent.sandbox.SandboxErrorCode;
 import io.agentscope.harness.agent.sandbox.SandboxException;
 import io.agentscope.harness.agent.sandbox.SandboxState;
+import io.agentscope.harness.agent.sandbox.WorkspaceMountSupport;
 import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
 import io.agentscope.harness.agent.sandbox.json.HarnessSandboxJacksonModule;
+import io.agentscope.harness.agent.sandbox.snapshot.RemoteSandboxSnapshot;
+import io.agentscope.harness.agent.sandbox.snapshot.RemoteSnapshotSpec;
 import io.agentscope.harness.agent.sandbox.snapshot.SandboxSnapshotSpec;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.Objects;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -79,6 +84,11 @@ public class AgentRunSandboxClient implements SandboxClient<AgentRunSandboxClien
 
         String sessionId = UUID.randomUUID().toString();
         String sandboxId = deriveSandboxId(sessionId);
+        String workspaceRoot = resolveWorkspaceRoot(workspaceSpec, merged.getWorkspaceRoot());
+
+        WorkspaceSpec effectiveSpec =
+                workspaceSpec != null ? workspaceSpec.copy() : new WorkspaceSpec();
+        effectiveSpec.setRoot(workspaceRoot);
 
         // 诊断：create 入口（Priority 4 新建沙箱的唯一来源），记录新 sessionId / 派生 sandboxId，
         // 配合调用栈可定位为何走到 create（load MISS / state store 不可用等）
@@ -91,15 +101,19 @@ public class AgentRunSandboxClient implements SandboxClient<AgentRunSandboxClien
 
         AgentRunSandboxState state = new AgentRunSandboxState();
         state.setSessionId(sessionId);
-        state.setWorkspaceSpec(workspaceSpec);
-        state.setWorkspaceRoot(merged.getWorkspaceRoot());
+        state.setWorkspaceSpec(effectiveSpec);
+        state.setWorkspaceRoot(workspaceRoot);
         state.setTemplateName(merged.getTemplateName());
         state.setAccountId(merged.getAccountId());
         state.setRegion(merged.getRegion());
+        state.setMcpServerUrl(merged.getMcpServerUrl());
+        state.setDataPlaneBaseUrl(resolveDataPlaneBaseUrlOrNull(merged));
+        state.setNasConfig(merged.getNasConfig());
+        state.setOssMountConfigs(merged.getOssMountConfigs());
         state.setSandboxId(sandboxId);
         state.setSandboxOwned(true);
         state.setWorkspaceRootReady(false);
-        state.setWorkspaceOnNas(isWorkspaceUnderMounts(merged));
+        state.setWorkspaceOnNas(isWorkspaceUnderMounts(workspaceRoot, merged));
 
         if (snapshotSpec != null) {
             state.setSnapshot(snapshotSpec.build(sessionId));
@@ -115,67 +129,58 @@ public class AgentRunSandboxClient implements SandboxClient<AgentRunSandboxClien
 
     @Override
     public Sandbox resume(SandboxState state) {
+        return resume(state, null);
+    }
+
+    @Override
+    public Sandbox resume(SandboxState state, AgentRunSandboxClientOptions options) {
         if (!(state instanceof AgentRunSandboxState ar)) {
             throw new IllegalArgumentException(
                     "Expected AgentRunSandboxState but got: " + state.getClass().getName());
         }
-        // 诊断：resume 入口（Priority 3 复用沙箱的唯一来源），记录复用的 sessionId / sandboxId，
-        // 便于核对 resume 出来的沙箱与第一轮 create 的是否一致
-        log.info(
-                "[sandbox-diag] client.resume: REUSE sessionId={}, sandboxId={},"
-                        + " workspaceRootReady={} (workspaceRoot old={} → new={})",
-                ar.getSessionId(),
-                ar.getSandboxId(),
-                ar.isWorkspaceRootReady(),
-                ar.getWorkspaceRoot(),
-                merge(null).getWorkspaceRoot());
-        // Refresh runtime configuration from current options. The persisted state may carry
-        // stale values (e.g. workspaceRoot changed from /home/agentscope/workspace to
-        // /home/user/workspace). These are operator settings, not per-sandbox facts, so the live
-        // options always win.
-        AgentRunSandboxClientOptions merged = merge(null);
-        String oldRoot = ar.getWorkspaceRoot();
-        String newRoot = merged.getWorkspaceRoot();
-        ar.setWorkspaceRoot(newRoot);
-        ar.setTemplateName(merged.getTemplateName());
-        ar.setAccountId(merged.getAccountId());
-        ar.setRegion(merged.getRegion());
-        // workspaceOnNas depends on mount config + workspaceRoot, both possibly changed.
-        ar.setWorkspaceOnNas(isWorkspaceUnderMounts(merged));
-        // Only invalidate the root-ready flag (and projection hash) when workspaceRoot actually
-        // changes — the persisted sandbox instance survives across acquire/release cycles
-        // (AgentRun reclaims it via idle timeout, not on shutdown), so an unchanged root means
-        // the workspace is still in place. Preserving ready=true lets start() take Branch A
-        // (ephemeral-only) and skip re-projecting files that are already present. Unconditionally
-        // resetting here was the cause of every turn re-running mkdir + workspace projection.
-        if (oldRoot == null || !oldRoot.equals(newRoot)) {
+        AgentRunSandboxClientOptions merged = merge(options);
+        applyPersistedCoordinates(merged, ar);
+        String previousRoot = ar.getWorkspaceRoot();
+        String workspaceRoot = resolveWorkspaceRoot(ar.getWorkspaceSpec(), previousRoot);
+        boolean hasPersistedMountConfig =
+                ar.getNasConfig() != null || ar.getOssMountConfigs() != null;
+        if (!Objects.equals(previousRoot, workspaceRoot)) {
             ar.setWorkspaceRootReady(false);
             ar.setWorkspaceProjectionHash(null);
+            ar.setWorkspaceRoot(workspaceRoot);
+            ar.setWorkspaceOnNas(isWorkspaceUnderMounts(workspaceRoot, merged));
+        } else if (hasPersistedMountConfig) {
+            ar.setWorkspaceOnNas(isWorkspaceUnderMounts(workspaceRoot, merged));
         }
         return build(ar, merged);
     }
 
+    /**
+     * Destroys an owned AgentRun sandbox without running a final workspace sync or snapshot. Safe
+     * to retry after provider expiry; failures are propagated and preserve the sandbox id for
+     * retry. Non-owned instances are left unchanged.
+     */
     @Override
     public void delete(Sandbox sandbox) {
         if (sandbox == null) {
             return;
         }
-        // Destroy the remote sandbox instance via HTTP delete. This is the only place an HTTP
-        // delete is issued — AgentRunSandbox#shutdown() is a no-op so the instance survives across
-        // acquire/release cycles (reclaimed by AgentRun idle timeout), and the explicit delete is
-        // reserved for real teardown.
-        if (sandbox instanceof AgentRunSandbox ars) {
-            try {
-                ars.destroyInstance();
-            } catch (Exception e) {
-                log.warn("[sandbox-agentrun] delete: destroyInstance failed: {}", e.getMessage());
-            }
+        if (!(sandbox instanceof AgentRunSandbox agentRun)) {
+            throw new IllegalArgumentException("Expected an AgentRunSandbox");
         }
         try {
-            sandbox.close();
+            // Do not stop/snapshot here: explicit deletion must also work after provider expiry.
+            agentRun.destroyInstance();
         } catch (Exception e) {
-            log.warn("[sandbox-agentrun] delete: close failed: {}", e.getMessage());
+            throw new SandboxException.SandboxRuntimeException(
+                    SandboxErrorCode.WORKSPACE_STOP_ERROR, "Failed to delete AgentRun sandbox", e);
         }
+    }
+
+    /** AgentRun supports reusing live instances between SDK-managed calls. */
+    @Override
+    public boolean supportsRetention() {
+        return true;
     }
 
     @Override
@@ -198,31 +203,121 @@ public class AgentRunSandboxClient implements SandboxClient<AgentRunSandboxClien
         }
     }
 
-    private Sandbox build(AgentRunSandboxState state, AgentRunSandboxClientOptions merged) {
-        AgentRunDataPlaneHttp http = new AgentRunDataPlaneHttp(merged);
-        return new AgentRunSandbox(state, merged, http);
+    /**
+     * Restores the runtime storage client omitted from remote snapshot JSON while keeping the
+     * persisted archive id, matching the Docker and Kubernetes clients.
+     */
+    @Override
+    public SandboxState deserializeState(String json, SandboxSnapshotSpec snapshotSpec) {
+        SandboxState state = deserializeState(json);
+        if (snapshotSpec instanceof RemoteSnapshotSpec remoteSpec
+                && state.getSnapshot() instanceof RemoteSandboxSnapshot snapshot) {
+            state.setSnapshot(new RemoteSandboxSnapshot(remoteSpec.getClient(), snapshot.getId()));
+        }
+        return state;
     }
 
-    private static boolean isWorkspaceUnderMounts(AgentRunSandboxClientOptions opt) {
-        String root = opt.getWorkspaceRoot();
+    private Sandbox build(AgentRunSandboxState state, AgentRunSandboxClientOptions merged) {
+        AgentRunDataPlaneHttp http = new AgentRunDataPlaneHttp(merged);
+        if (isBlank(merged.getMcpServerUrl())) {
+            return new AgentRunSandbox(state, merged, http);
+        }
+        return new AgentRunSandbox(state, merged, http, new AgentRunMcpChannel(merged), true);
+    }
+
+    private static void applyPersistedCoordinates(
+            AgentRunSandboxClientOptions merged, AgentRunSandboxState state) {
+        if (!isBlank(state.getTemplateName())) {
+            merged.setTemplateName(state.getTemplateName());
+        }
+        if (!isBlank(state.getAccountId())) {
+            merged.setAccountId(state.getAccountId());
+        }
+        if (!isBlank(state.getRegion())) {
+            merged.setRegion(state.getRegion());
+        }
+        if (!isBlank(state.getMcpServerUrl())) {
+            merged.setMcpServerUrl(state.getMcpServerUrl());
+        }
+        if (!isBlank(state.getDataPlaneBaseUrl())) {
+            merged.setDataPlaneBaseUrl(state.getDataPlaneBaseUrl());
+        }
+        if (state.getNasConfig() != null) {
+            merged.setNasConfig(state.getNasConfig());
+        }
+        if (state.getOssMountConfigs() != null) {
+            merged.setOssMountConfigs(state.getOssMountConfigs());
+        }
+    }
+
+    private static boolean isBlank(String value) {
+        return value == null || value.isBlank();
+    }
+
+    private static String resolveDataPlaneBaseUrlOrNull(AgentRunSandboxClientOptions options) {
+        if (!isBlank(options.getDataPlaneBaseUrl())
+                || (!isBlank(options.getAccountId()) && !isBlank(options.getRegion()))) {
+            return options.getResolvedDataPlaneBaseUrl();
+        }
+        return null;
+    }
+
+    private static boolean isWorkspaceUnderMounts(String root, AgentRunSandboxClientOptions opt) {
         if (root == null || root.isBlank()) {
             return false;
         }
         AgentRunNasMountConfig nas = opt.getNasConfig();
-        if (nas != null && nas.getMountDir() != null && root.startsWith(nas.getMountDir())) {
+        if (nas != null && coversMountDir(root, nas.getMountDir())) {
             return true;
         }
         if (opt.getOssMountConfigs() != null) {
             for (AgentRunOssMountConfig m : opt.getOssMountConfigs()) {
-                if (m != null
-                        && m.getMountDir() != null
-                        && !m.isReadOnly()
-                        && root.startsWith(m.getMountDir())) {
+                if (m != null && !m.isReadOnly() && coversMountDir(root, m.getMountDir())) {
                     return true;
                 }
             }
         }
         return false;
+    }
+
+    private static boolean coversMountDir(String workspaceRoot, String mountDir) {
+        if (workspaceRoot == null
+                || workspaceRoot.isBlank()
+                || mountDir == null
+                || mountDir.isBlank()
+                || hasDotSegments(workspaceRoot)
+                || hasDotSegments(mountDir)) {
+            return false;
+        }
+        String normalizedRoot = WorkspaceMountSupport.normalizeVirtualPath(workspaceRoot);
+        String normalizedMount = WorkspaceMountSupport.normalizeVirtualPath(mountDir);
+        if (!normalizedRoot.startsWith("/") || !normalizedMount.startsWith("/")) {
+            return false;
+        }
+        if ("/".equals(normalizedMount)) {
+            return true;
+        }
+        return normalizedRoot.equals(normalizedMount)
+                || normalizedRoot.startsWith(normalizedMount + "/");
+    }
+
+    private static boolean hasDotSegments(String path) {
+        for (String segment : path.strip().replace('\\', '/').split("/")) {
+            if (".".equals(segment) || "..".equals(segment)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String resolveWorkspaceRoot(WorkspaceSpec spec, String fallback) {
+        if (spec != null
+                && spec.isRootExplicitlySet()
+                && spec.getRoot() != null
+                && !spec.getRoot().isBlank()) {
+            return spec.getRoot();
+        }
+        return fallback;
     }
 
     private AgentRunSandboxClientOptions merge(AgentRunSandboxClientOptions call) {
@@ -244,6 +339,12 @@ public class AgentRunSandboxClient implements SandboxClient<AgentRunSandboxClien
         }
         if (call.getTemplateName() != null) {
             o.setTemplateName(call.getTemplateName());
+        }
+        if (call.getMcpServerUrl() != null) {
+            o.setMcpServerUrl(call.getMcpServerUrl());
+        }
+        if (call.getMcpEndpoint() != null) {
+            o.setMcpEndpoint(call.getMcpEndpoint());
         }
         if (call.getNasConfig() != null) {
             o.setNasConfig(call.getNasConfig());
@@ -272,6 +373,8 @@ public class AgentRunSandboxClient implements SandboxClient<AgentRunSandboxClien
         o.setDataPlaneBaseUrl(src.getDataPlaneBaseUrl());
         o.setTemplateName(src.getTemplateName());
         o.setSandboxIdleTimeoutSeconds(src.getSandboxIdleTimeoutSeconds());
+        o.setMcpServerUrl(src.getMcpServerUrl());
+        o.setMcpEndpoint(src.getMcpEndpoint());
         o.setNasConfig(src.getNasConfig());
         o.setOssMountConfigs(src.getOssMountConfigs());
         o.setWorkspaceRoot(src.getWorkspaceRoot());

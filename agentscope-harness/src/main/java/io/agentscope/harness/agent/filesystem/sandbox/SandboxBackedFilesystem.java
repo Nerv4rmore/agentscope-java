@@ -16,6 +16,7 @@
 package io.agentscope.harness.agent.filesystem.sandbox;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.journal.AtomicJournalStorage;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.model.ExecuteResponse;
 import io.agentscope.harness.agent.filesystem.model.FileDownloadResponse;
@@ -28,24 +29,25 @@ import io.agentscope.harness.agent.sandbox.SandboxContext;
 import io.agentscope.harness.agent.sandbox.SandboxException;
 import io.agentscope.harness.agent.sandbox.SandboxFileTransfer;
 import io.agentscope.harness.agent.sandbox.SandboxManager;
+import io.agentscope.harness.agent.sandbox.SandboxReleasePolicy;
 import io.agentscope.harness.agent.sandbox.SandboxState;
 import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
-
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
 import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
-import java.io.IOException;
-import java.io.InputStream;
 import java.io.InterruptedIOException;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Locale;
-import java.util.Map;
-import java.util.UUID;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -55,7 +57,15 @@ public class SandboxBackedFilesystem extends BaseSandboxFilesystem implements Sa
     private static final Logger log = LoggerFactory.getLogger(SandboxBackedFilesystem.class);
 
     private final String fsId;
-    // 仅显式固定实例使用此字段，调用生命周期不得写入共享代理。
+    private volatile AbstractFilesystem journalBackend;
+
+    /** Supplies the native journal store when the parent and children share a prebuilt proxy. */
+    public synchronized void bindJournalBackend(AbstractFilesystem backend) {
+        if (journalBackend != null && journalBackend != backend) {
+            throw new IllegalStateException("Sandbox journal backend already configured");
+        }
+        journalBackend = java.util.Objects.requireNonNull(backend);
+    }
     private volatile Sandbox sandbox;
 
     private static final class CallState {
@@ -171,7 +181,23 @@ public class SandboxBackedFilesystem extends BaseSandboxFilesystem implements Sa
     private static final int UNHEALTHY_EXEC_CIRCUIT_BREAK_THRESHOLD = 3;
 
     public SandboxBackedFilesystem() {
+        this(null);
+    }
+
+    /**
+     * @param journalBackend backing filesystem for native Thread journals, or {@code null} when
+     *     not configured; only journal operations delegate to this backend
+     */
+    public SandboxBackedFilesystem(AbstractFilesystem journalBackend) {
         this.fsId = "sandbox-" + UUID.randomUUID().toString().substring(0, 8);
+        this.journalBackend = journalBackend;
+    }
+
+    @Override
+    public AtomicJournalStorage journalStorage(RuntimeContext runtimeContext) {
+        return journalBackend != null
+                ? journalBackend.journalStorage(runtimeContext)
+                : super.journalStorage(runtimeContext);
     }
 
     @Override
@@ -257,6 +283,21 @@ public class SandboxBackedFilesystem extends BaseSandboxFilesystem implements Sa
     }
 
     @Override
+    EditScope editScope(RuntimeContext context) {
+        Sandbox active = requireSandbox(context);
+        // A concurrent setSandbox must not redirect a waiting edit or its upload.
+        if (context == null || context.get(SandboxAcquireResult.class) == null) {
+            context =
+                    RuntimeContext.builder(context)
+                            .put(
+                                    SandboxAcquireResult.class,
+                                    SandboxAcquireResult.userManaged(active))
+                            .build();
+        }
+        return new EditScope(active, context);
+    }
+
+    @Override
     public ExecuteResponse execute(
             RuntimeContext runtimeContext, String command, Integer timeoutSeconds) {
         Sandbox active = requireSandbox(runtimeContext);
@@ -282,11 +323,13 @@ public class SandboxBackedFilesystem extends BaseSandboxFilesystem implements Sa
                     result.truncated());
             return new ExecuteResponse(
                     result.combinedOutput(), result.exitCode(), result.truncated());
+        } catch (SandboxException.ExecStatusUnknownException e) {
+            return new ExecuteResponse(e.getMessage(), null, false);
         } catch (SandboxException.ExecTimeoutException e) {
             // 超时说明命令通道至少接受了命令，不计为不健康
             consecutiveUnhealthyExecs.set(0);
             log.warn("[sandbox-diag] execute TIMEOUT: cmd={}", command);
-            return new ExecuteResponse(e.getMessage(), 124, false);
+            return new ExecuteResponse(e.getMessage(), 124, false, true);
         } catch (SandboxException.ExecException e) {
             String combined =
                     (e.getStdout() != null ? e.getStdout() : "")
@@ -324,7 +367,7 @@ public class SandboxBackedFilesystem extends BaseSandboxFilesystem implements Sa
                     "[sandbox-diag] execute EXEC ERROR: exitCode={}, msg={}",
                     e.getExitCode(),
                     e.getMessage());
-            return new ExecuteResponse(combined, e.getExitCode(), false);
+            return new ExecuteResponse(combined, e.getExitCode(), false, e.isTimedOut());
         } catch (Exception e) {
             // 诊断：execute 异常被吞成 ExecuteResponse（模型看到错误文本而非抛异常，
             // 这是模型反复重试 execute 的原因）
@@ -524,7 +567,17 @@ public class SandboxBackedFilesystem extends BaseSandboxFilesystem implements Sa
                             if (result.isSelfManaged()) {
                                 PinnedSandboxFilesystem.markSandboxReleased(acquired);
                             }
-                            call.manager.release(result);
+                            try {
+                                call.manager.discard(result);
+                            } catch (Exception cleanupFailure) {
+                                startErr.addSuppressed(cleanupFailure);
+                            }
+                            if (result.getReleasePolicy() == SandboxReleasePolicy.RETAIN) {
+                                call.manager.persistState(
+                                        result, call.sandboxContext, call.runtimeContext);
+                            } else {
+                                call.manager.release(result);
+                            }
                         } catch (Exception releaseErr) {
                             log.warn(
                                     "[sandbox-fs] Failed to release sandbox after start failure",
@@ -562,7 +615,11 @@ public class SandboxBackedFilesystem extends BaseSandboxFilesystem implements Sa
 
         String archivePath = resolveArchivePath(active, path);
         ByteArrayOutputStream output = new ByteArrayOutputStream();
-        try (TarArchiveOutputStream tar = new TarArchiveOutputStream(output)) {
+        // UTF-8 entry names: this archive is extracted container-side, where tar decodes
+        // names as UTF-8 — the platform default would mangle non-ASCII paths on JVMs
+        // whose default is not UTF-8 (same pinning as the projection tar writer).
+        try (TarArchiveOutputStream tar =
+                new TarArchiveOutputStream(output, StandardCharsets.UTF_8.name())) {
             tar.setLongFileMode(TarArchiveOutputStream.LONGFILE_POSIX);
             TarArchiveEntry entry = new TarArchiveEntry(archivePath);
             entry.setSize(content.length);

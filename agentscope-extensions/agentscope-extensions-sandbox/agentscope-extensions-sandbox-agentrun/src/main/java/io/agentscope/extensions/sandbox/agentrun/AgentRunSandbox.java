@@ -21,30 +21,21 @@ import io.agentscope.harness.agent.sandbox.ExecResult;
 import io.agentscope.harness.agent.sandbox.SandboxErrorCode;
 import io.agentscope.harness.agent.sandbox.SandboxException;
 import io.agentscope.harness.agent.sandbox.WorkspaceMountSupport;
-
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-
+import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
+import java.util.Base64;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * {@link io.agentscope.harness.agent.sandbox.Sandbox} backed by an Alibaba Cloud AgentRun sandbox
  * (FC 3.0 Sandbox API 2025-09-10).
  *
- * <p>All operations — sandbox lifecycle, command execution, file upload/download — run over the
- * AgentRun data-plane REST API. When the sandbox state declares {@code workspaceOnNas=true},
- * persistence is delegated entirely to the NAS mount and {@link #doPersistWorkspace()} is a no-op;
- * otherwise the sandbox falls back to a tar-via-HTTP archive (pack on the sandbox, download the
- * tarball, and reverse on hydrate).
+ * <p>Execution uses the HTTP data plane unless an MCP server is explicitly configured.
+ * Persistent NAS workspaces do not require snapshot archives.
  *
- * <p><b>HTTP REST 方案：</b>沙箱实例通过控制面 {@code POST /sandboxes} 显式创建（带确定性
- * sandboxId），命令执行走 {@code POST /sandboxes/{id}/processes/cmd}，文件上传/下载走
- * {@code /sandboxes/{id}/filesystem/upload|download}。不再依赖 MCP 协议，避免 MCP session 管理
- * 的复杂性。沙箱实例由 {@code sandboxIdleTimeoutSeconds} 控制 idle 回收；resume 时通过
- * {@code GET /sandboxes/{id}} 探活，若已被回收则重建。
- *
- * @deprecated Use {@code E2bSandbox} from a direct E2B SDK implementation instead.
+ * @deprecated Use the E2B sandbox implementation for new deployments.
  */
 @Deprecated
 public class AgentRunSandbox extends AbstractBaseSandbox {
@@ -52,6 +43,10 @@ public class AgentRunSandbox extends AbstractBaseSandbox {
     private static final Logger log = LoggerFactory.getLogger(AgentRunSandbox.class);
 
     private static final int OUTPUT_TRUNCATE_BYTES = 512 * 1024;
+    private static final int TAR_TIMEOUT_SECONDS = 300;
+    private static final int START_WAIT_SECONDS = 300;
+    private static final int B64_CHUNK = 4000;
+
     private static final int SANDBOX_READY_WAIT_SECONDS = 60;
     private static final String WS_TAR_PATH = "/tmp/agentscope-ws.tar";
     // createAndReady 的最大“创建+探活”尝试次数（首次 + 探活失败后再重建一次）
@@ -64,44 +59,362 @@ public class AgentRunSandbox extends AbstractBaseSandbox {
     private final AgentRunSandboxState arState;
     private final AgentRunSandboxClientOptions options;
     private final AgentRunDataPlaneHttp http;
+    private final AgentRunMcpChannel mcp;
+    private final boolean localMcpOwned;
+
+    // Only this start's newly allocated sandbox id may be deleted if initialization fails.
+    private String sandboxCreatedDuringStart;
 
     public AgentRunSandbox(
             AgentRunSandboxState state,
             AgentRunSandboxClientOptions options,
             AgentRunDataPlaneHttp http) {
-        super(state);
+        this(state, options, http, null, false);
+    }
+
+    public AgentRunSandbox(
+            AgentRunSandboxState state,
+            AgentRunSandboxClientOptions options,
+            AgentRunDataPlaneHttp http,
+            AgentRunMcpChannel mcp) {
+        this(state, options, http, mcp, state != null && state.isSandboxOwned());
+    }
+
+    AgentRunSandbox(
+            AgentRunSandboxState state,
+            AgentRunSandboxClientOptions options,
+            AgentRunDataPlaneHttp http,
+            AgentRunMcpChannel mcp,
+            boolean localMcpOwned) {
+        super(alignWorkspaceRoot(state));
         this.arState = state;
         this.options = options;
         this.http = http;
+        this.mcp = mcp;
+        this.localMcpOwned = localMcpOwned;
+    }
+
+    private static AgentRunSandboxState alignWorkspaceRoot(AgentRunSandboxState state) {
+        if (state != null) {
+            WorkspaceSpec spec =
+                    state.getWorkspaceSpec() != null
+                            ? state.getWorkspaceSpec().copy()
+                            : new WorkspaceSpec();
+            spec.setRoot(state.getWorkspaceRoot());
+            state.setWorkspaceSpec(spec);
+        }
+        return state;
     }
 
     @Override
-    public void start() throws Exception {
-        log.info(
-                "[sandbox-diag] start ENTER: sandboxId={}, sessionId={}, workspaceRootReady={},"
-                        + " workspaceOnNas={}, projectionHash={}",
-                arState.getSandboxId(),
-                arState.getSessionId(),
-                arState.isWorkspaceRootReady(),
-                arState.isWorkspaceOnNas(),
-                arState.getWorkspaceProjectionHash());
+    protected void doPrepareSandbox() throws Exception {
+        sandboxCreatedDuringStart = null;
         if (WorkspaceMountSupport.hasBindMounts(arState.getWorkspaceSpec())) {
             log.warn(
                     "[sandbox-agentrun] WorkspaceSpec contains bind_mount entries; "
                             + "AgentRun does not apply host bind mounts — paths are not mounted.");
         }
-        doStart();
+        if (mcp != null) {
+            ensureSandbox();
+            mcp.connect();
+        } else {
+            ensureSandboxInstance();
+        }
     }
 
-    private void doStart() throws Exception {
-        // HTTP REST 方案：显式创建/探活沙箱实例，再走 4-Branch 工作区初始化。
-        log.info(
-                "[sandbox-diag] doStart step1 ensureSandboxInstance: sandboxId={}",
-                arState.getSandboxId());
-        ensureSandboxInstance();
-        log.info("[sandbox-diag] doStart step2 super.start: sandboxId={}", arState.getSandboxId());
-        super.start();
-        log.info("[sandbox-diag] doStart DONE: sandboxId={}", arState.getSandboxId());
+    @Override
+    public void stop() throws Exception {
+        if (isStartFailed()) {
+            return;
+        }
+        try {
+            if (arState.isWorkspaceOnNas()) {
+                try {
+                    if (mcp == null) {
+                        http.exec(arState.getSandboxId(), "sync", null, 5);
+                    } else {
+                        mcp.exec("sync", null, 5);
+                    }
+                } catch (Exception e) {
+                    log.warn("[sandbox-agentrun] sync before stop failed: {}", e.getMessage());
+                }
+            }
+            super.stop();
+        } catch (Throwable t) {
+            if (localMcpOwned) {
+                closeMcpBestEffort();
+            }
+            throw t;
+        }
+    }
+
+    /**
+     * Returns whether this local handle is between successful start and stop, and has not been
+     * explicitly deleted. This is not a remote liveness probe: a retained remote sandbox can still
+     * exist after stop has made this method return false.
+     */
+    @Override
+    public boolean isRunning() {
+        return super.isRunning() && arState.getSandboxId() != null;
+    }
+
+    /**
+     * Preserves the remote sandbox on {@code RETAIN} release while closing any local MCP transport
+     * channel created for this call.
+     */
+    @Override
+    public void onRetained() {
+        if (localMcpOwned) {
+            closeMcpBestEffort();
+        }
+    }
+
+    /**
+     * Closes local MCP resources and deletes only a sandbox allocated during this {@link #start()}
+     * attempt; pre-existing retained sandboxes survive.
+     */
+    @Override
+    public void cleanupAfterStartFailure() throws Exception {
+        if (localMcpOwned) {
+            closeMcpBestEffort();
+        }
+        if (arState.isSandboxOwned() && sandboxCreatedDuringStart != null) {
+            http.deleteSandbox(sandboxCreatedDuringStart);
+            if (sandboxCreatedDuringStart.equals(arState.getSandboxId())) {
+                arState.setSandboxId(null);
+                arState.setWorkspaceRootReady(false);
+                arState.setWorkspaceProjectionHash(null);
+            }
+            sandboxCreatedDuringStart = null;
+        }
+    }
+
+    @Override
+    public void shutdown() throws Exception {
+        // HTTP sessions are reclaimed by the idle timeout or explicitly via client.delete().
+        if (mcp != null) {
+            destroyInstance();
+        }
+    }
+
+    void destroyInstance() throws Exception {
+        if (localMcpOwned) {
+            closeMcpBestEffort();
+        }
+        // A non-owned sandbox is managed externally, so closing this adapter must never delete the
+        // remote sandbox (nor close an externally injected MCP channel when !localMcpOwned).
+        if (!arState.isSandboxOwned()) {
+            return;
+        }
+        String id = arState.getSandboxId();
+        if (id != null && !id.isBlank()) {
+            http.deleteSandbox(id);
+        }
+        arState.setSandboxId(null);
+        arState.setWorkspaceRootReady(false);
+        arState.setWorkspaceProjectionHash(null);
+        sandboxCreatedDuringStart = null;
+    }
+
+    @Override
+    protected boolean probeWorkspaceRootForPreservedResume() throws Exception {
+        if (arState.isWorkspaceOnNas()) {
+            // Files live on a persistent mount — the directory is durable across sandbox
+            // recreations, so we treat it as preserved without probing.
+            return true;
+        }
+        return super.probeWorkspaceRootForPreservedResume();
+    }
+
+    @Override
+    protected ExecResult doExec(RuntimeContext runtimeContext, String command, int timeoutSeconds)
+            throws Exception {
+        if (mcp == null) {
+            return execHttp(runtimeContext, command, timeoutSeconds);
+        }
+        AgentRunMcpChannel.ExecResult r =
+                mcp.exec(command, relativeOrAbsoluteCwd(), timeoutSeconds);
+        String out = r.stdout != null ? r.stdout : "";
+        boolean truncated = out.length() >= OUTPUT_TRUNCATE_BYTES;
+        if (truncated) {
+            out = out.substring(0, OUTPUT_TRUNCATE_BYTES);
+        }
+        ExecResult result = new ExecResult(r.exitCode, out, r.stderr, truncated);
+        if (!result.ok()) {
+            throw new SandboxException.ExecException(r.exitCode, out, r.stderr);
+        }
+        return result;
+    }
+
+    @Override
+    protected InputStream doPersistWorkspace() throws Exception {
+        if (mcp == null) {
+            return persistHttp();
+        }
+        if (arState.isWorkspaceOnNas()) {
+            // Persistence is handled by the NAS/OSS mount — nothing to archive.
+            return InputStream.nullInputStream();
+        }
+        String root = arState.getWorkspaceRoot();
+        String cmd = "tar -cf - -C " + shellSingleQuote(root) + " . | base64 -w0";
+        AgentRunMcpChannel.ExecResult r = mcp.exec(cmd, null, TAR_TIMEOUT_SECONDS);
+        if (r.exitCode != 0) {
+            throw new SandboxException.SandboxRuntimeException(
+                    SandboxErrorCode.WORKSPACE_ARCHIVE_WRITE_ERROR,
+                    "AgentRun tar failed (exit=" + r.exitCode + "): " + r.stderr);
+        }
+        String b64 = (r.stdout != null ? r.stdout : "").replace("\n", "").replace("\r", "");
+        byte[] raw = Base64.getDecoder().decode(b64);
+        return new ByteArrayInputStream(raw);
+    }
+
+    @Override
+    protected void doHydrateWorkspace(InputStream archive) throws Exception {
+        if (mcp == null) {
+            hydrateHttp(archive);
+            return;
+        }
+        String root = arState.getWorkspaceRoot();
+        byte[] all = archive.readAllBytes();
+        if (all.length == 0) {
+            return;
+        }
+        String b64 = Base64.getEncoder().encodeToString(all);
+        mcp.exec("rm -f /tmp/agentscope-ws.b64", null, 30);
+        for (int i = 0; i < b64.length(); i += B64_CHUNK) {
+            String chunk = b64.substring(i, Math.min(b64.length(), i + B64_CHUNK));
+            String py =
+                    "import pathlib; pathlib.Path('/tmp/agentscope-ws.b64').open('a').write("
+                            + jsonLiteral(chunk)
+                            + ")";
+            AgentRunMcpChannel.ExecResult chunkRes =
+                    mcp.exec("python3 -c " + shellSingleQuote(py), null, 120);
+            if (chunkRes.exitCode != 0) {
+                throw new SandboxException.SandboxRuntimeException(
+                        SandboxErrorCode.WORKSPACE_ARCHIVE_READ_ERROR,
+                        "AgentRun chunk write failed: " + chunkRes.stderr);
+            }
+        }
+        String pyFin =
+                "import base64,pathlib,subprocess; d="
+                        + jsonLiteral(root)
+                        + "; raw=base64.standard_b64decode(pathlib.Path('/tmp/agentscope-ws.b64').read_text());"
+                        + " subprocess.run(['tar','xpf','-','-C',d],input=raw,check=True)";
+        AgentRunMcpChannel.ExecResult finRes =
+                mcp.exec("python3 -c " + shellSingleQuote(pyFin), null, TAR_TIMEOUT_SECONDS);
+        if (finRes.exitCode != 0) {
+            throw new SandboxException.SandboxRuntimeException(
+                    SandboxErrorCode.WORKSPACE_ARCHIVE_READ_ERROR,
+                    "AgentRun tar extract failed: " + finRes.stderr);
+        }
+    }
+
+    @Override
+    protected void doSetupWorkspace() throws Exception {
+        if (mcp == null) {
+            setupHttp();
+            return;
+        }
+        mcp.exec("mkdir -p " + shellSingleQuote(arState.getWorkspaceRoot()), null, 30);
+    }
+
+    @Override
+    protected void doDestroyWorkspace() throws Exception {
+        if (mcp == null) {
+            destroyHttpWorkspace();
+            return;
+        }
+        if (arState.isWorkspaceOnNas()) {
+            // Do not destroy NAS-backed workspaces; the mount is shared/persistent.
+            return;
+        }
+        try {
+            mcp.exec("rm -rf " + shellSingleQuote(arState.getWorkspaceRoot()), null, 30);
+        } catch (Exception e) {
+            // best-effort
+        }
+    }
+
+    @Override
+    protected String getWorkspaceRoot() {
+        return arState.getWorkspaceRoot();
+    }
+
+    @Override
+    protected boolean isSandboxAllocationCreatedDuringStart() {
+        return sandboxCreatedDuringStart != null;
+    }
+
+    private void ensureSandbox() throws Exception {
+        String id = arState.getSandboxId();
+        boolean derivedFromNullId = false;
+        if (id == null || id.isBlank()) {
+            if (!arState.isSandboxOwned()
+                    || arState.getSessionId() == null
+                    || arState.getSessionId().isBlank()) {
+                throw new SandboxException.SandboxConfigurationException(
+                        "AgentRun sandbox id is not set — call AgentRunSandboxClient#create or"
+                                + " resume");
+            }
+            id = AgentRunSandboxClient.deriveSandboxId(arState.getSessionId());
+            markWorkspaceUnready();
+            derivedFromNullId = true;
+        }
+        if (!arState.isSandboxOwned()) {
+            http.getSandbox(id);
+            http.waitUntilReady(id, 30);
+            return;
+        }
+        try {
+            http.getSandbox(id);
+            // Already exists; assume it's reusable (READY/RUNNING). Poll once to be sure.
+            http.waitUntilReady(id, 30);
+            if (derivedFromNullId) {
+                arState.setSandboxId(id);
+            }
+            return;
+        } catch (SandboxException.SandboxRuntimeException e) {
+            if (!isNotFound(e)) {
+                throw e;
+            }
+            markWorkspaceUnready();
+        }
+        createAndWaitSandbox(id);
+    }
+
+    private void createAndWaitSandbox(String id) throws Exception {
+        try {
+            http.createSandbox(id);
+        } catch (Exception e) {
+            // This path follows a GET 404. A failed POST, including 409 Conflict, does not
+            // prove that this start owns the remote sandbox.
+            arState.setSandboxId(null);
+            throw e;
+        }
+        arState.setSandboxId(id);
+        sandboxCreatedDuringStart = id;
+        http.waitUntilReady(id, START_WAIT_SECONDS);
+    }
+
+    private void markWorkspaceUnready() {
+        arState.setWorkspaceRootReady(false);
+        arState.setWorkspaceProjectionHash(null);
+    }
+
+    private void closeMcpBestEffort() {
+        try {
+            mcp.close();
+        } catch (Exception ignore) {
+            // best-effort
+        }
+    }
+
+    private static boolean isNotFound(Exception e) {
+        if (e instanceof AgentRunDataPlaneHttp.DataPlaneHttpException httpEx) {
+            return httpEx.statusCode() == 404;
+        }
+        String m = e.getMessage();
+        return m != null && m.startsWith("AgentRun HTTP 404");
     }
 
     /**
@@ -120,10 +433,20 @@ public class AgentRunSandbox extends AbstractBaseSandbox {
     private void ensureSandboxInstance() throws Exception {
         String sandboxId = arState.getSandboxId();
         if (sandboxId == null || sandboxId.isBlank()) {
-            throw new SandboxException.SandboxConfigurationException(
-                    "AgentRun sandboxId is required (set on AgentRunSandboxState)");
+            if (!arState.isSandboxOwned() || arState.getSessionId() == null
+                    || arState.getSessionId().isBlank()) {
+                throw new SandboxException.SandboxConfigurationException(
+                        "AgentRun sandbox id is not set");
+            }
+            sandboxId = AgentRunSandboxClient.deriveSandboxId(arState.getSessionId());
+            arState.setSandboxId(sandboxId);
+            markWorkspaceUnready();
         }
-
+        if (!arState.isSandboxOwned()) {
+            http.getSandbox(sandboxId);
+            http.waitUntilReady(sandboxId, SANDBOX_READY_WAIT_SECONDS);
+            return;
+        }
         com.fasterxml.jackson.databind.JsonNode existing = http.getSandboxOrNull(sandboxId);
         if (existing == null) {
             // 场景 1：实例不存在（404），全新创建
@@ -214,7 +537,9 @@ public class AgentRunSandbox extends AbstractBaseSandbox {
 
     /** 单次创建实例并等待状态 READY（不含 exec 通道探活）。 */
     private void createOnce(String sandboxId) throws Exception {
+        markWorkspaceUnready();
         com.fasterxml.jackson.databind.JsonNode resp = http.createSandbox(sandboxId);
+        arState.setSandboxId(sandboxId);
         // 若 API 返回了不同的 sandboxId，更新 state（通常返回值与请求一致）
         if (resp != null && resp.has("sandboxId")) {
             String respId = resp.get("sandboxId").asText();
@@ -226,6 +551,7 @@ public class AgentRunSandbox extends AbstractBaseSandbox {
                 arState.setSandboxId(respId);
             }
         }
+        sandboxCreatedDuringStart = arState.getSandboxId();
         http.waitUntilReady(arState.getSandboxId(), SANDBOX_READY_WAIT_SECONDS);
     }
 
@@ -244,52 +570,16 @@ public class AgentRunSandbox extends AbstractBaseSandbox {
         }
     }
 
-    @Override
-    public void stop() throws Exception {
-        if (arState.isWorkspaceOnNas()) {
-            try {
-                http.exec(arState.getSandboxId(), "sync", null, 5);
-            } catch (Exception e) {
-                log.warn("[sandbox-agentrun] sync before stop failed: {}", e.getMessage());
-            }
-        }
-        super.stop();
-    }
-
-    @Override
-    public void shutdown() throws Exception {
-        // 实例跨调用复用，由 idle timeout 回收；显式删除走 destroyInstance()。
-    }
-
-    /** 仅由 {@link AgentRunSandboxClient#delete} 调用，通过 HTTP 删除自有实例。 */
-    void destroyInstance() throws Exception {
-        if (!arState.isSandboxOwned()) {
-            return;
-        }
-        String id = arState.getSandboxId();
-        if (id != null && !id.isBlank()) {
-            http.deleteSandbox(id);
-        }
-    }
-
-    @Override
-    protected boolean probeWorkspaceRootForPreservedResume() {
-        if (arState.isWorkspaceOnNas()) {
-            // Files live on a persistent mount — the directory is durable across sandbox
-            // recreations, so we treat it as preserved without probing.
-            return true;
-        }
-        return super.probeWorkspaceRootForPreservedResume();
-    }
-
-    @Override
-    protected ExecResult doExec(RuntimeContext runtimeContext, String command, int timeoutSeconds)
+    private ExecResult execHttp(RuntimeContext runtimeContext, String command, int timeoutSeconds)
             throws Exception {
         String sandboxId = arState.getSandboxId();
         try {
             return execOnce(sandboxId, command, timeoutSeconds);
         } catch (Exception e) {
             // 实例可能被 idle-timeout 回收（HTTP 404），重建后重试一次
+            if (!arState.isSandboxOwned()) {
+                throw e;
+            }
             if (AgentRunDataPlaneHttp.isNotFound(e)) {
                 log.warn(
                         "[sandbox-agentrun] doExec: sandbox not found (404), recreating instance"
@@ -358,8 +648,7 @@ public class AgentRunSandbox extends AbstractBaseSandbox {
         return result;
     }
 
-    @Override
-    protected InputStream doPersistWorkspace() throws Exception {
+    private InputStream persistHttp() throws Exception {
         if (arState.isWorkspaceOnNas()) {
             // Persistence is handled by the NAS/OSS mount — nothing to archive.
             return InputStream.nullInputStream();
@@ -385,8 +674,7 @@ public class AgentRunSandbox extends AbstractBaseSandbox {
         return new ByteArrayInputStream(tarBytes);
     }
 
-    @Override
-    protected void doHydrateWorkspace(InputStream archive) throws Exception {
+    private void hydrateHttp(InputStream archive) throws Exception {
         String root = arState.getWorkspaceRoot();
         String sandboxId = arState.getSandboxId();
         byte[] all = archive.readAllBytes();
@@ -413,8 +701,7 @@ public class AgentRunSandbox extends AbstractBaseSandbox {
         }
     }
 
-    @Override
-    protected void doSetupWorkspace() throws Exception {
+    private void setupHttp() throws Exception {
         String root = arState.getWorkspaceRoot();
         log.info("[sandbox-projection] doSetupWorkspace: mkdir -p {}", root);
         ExecResult res =
@@ -434,8 +721,7 @@ public class AgentRunSandbox extends AbstractBaseSandbox {
         }
     }
 
-    @Override
-    protected void doDestroyWorkspace() throws Exception {
+    private void destroyHttpWorkspace() throws Exception {
         if (arState.isWorkspaceOnNas()) {
             // Do not destroy NAS-backed workspaces; the mount is shared/persistent.
             return;
@@ -449,11 +735,6 @@ public class AgentRunSandbox extends AbstractBaseSandbox {
         } catch (Exception e) {
             // best-effort
         }
-    }
-
-    @Override
-    protected String getWorkspaceRoot() {
-        return arState.getWorkspaceRoot();
     }
 
     /**

@@ -42,6 +42,8 @@ public class AgentRunSandboxClientOptions extends SandboxClientOptions {
     private String region;
     private String dataPlaneBaseUrl;
     private String templateName;
+    private String mcpServerUrl;
+    private String mcpEndpoint = "/mcp";
     private int sandboxIdleTimeoutSeconds = 1800;
     private AgentRunNasMountConfig nasConfig;
     private List<AgentRunOssMountConfig> ossMountConfigs = new ArrayList<>();
@@ -191,6 +193,24 @@ public class AgentRunSandboxClientOptions extends SandboxClientOptions {
 
     public AgentRunSandboxClientOptions setTemplateName(String templateName) {
         this.templateName = templateName;
+        return this;
+    }
+
+    public String getMcpServerUrl() {
+        return mcpServerUrl;
+    }
+
+    public AgentRunSandboxClientOptions setMcpServerUrl(String mcpServerUrl) {
+        this.mcpServerUrl = mcpServerUrl;
+        return this;
+    }
+
+    public String getMcpEndpoint() {
+        return mcpEndpoint;
+    }
+
+    public AgentRunSandboxClientOptions setMcpEndpoint(String mcpEndpoint) {
+        this.mcpEndpoint = mcpEndpoint != null && !mcpEndpoint.isBlank() ? mcpEndpoint : "/mcp";
         return this;
     }
 

@@ -29,7 +29,9 @@ import static org.mockito.Mockito.when;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.internal.PromptCacheMetadata;
 import io.agentscope.core.message.ImageBlock;
+import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
@@ -418,11 +420,25 @@ class ContextPipelineV2Test {
         }
         messages.add(projection);
         var input = new ModelCallInput(messages, List.of(), null, model(10000));
+        Msg expectedProjection =
+                projection.withMetadata(
+                        Map.of(
+                                Msg.METADATA_SYNTHETIC,
+                                true,
+                                Msg.METADATA_REMINDER_KIND,
+                                "subagent_state",
+                                MessageMetadataKeys.CACHE_CONTROL,
+                                Boolean.FALSE,
+                                PromptCacheMetadata.CACHE_CONTROL_PROJECTION,
+                                Boolean.TRUE));
         var plain =
                 new HarnessContextBuilder(ContextPolicy.defaults(), null, null)
                         .prepare(mock(Agent.class), rc, input, "plain", Purpose.REASONING)
                         .block();
-        assertEquals(messages, plain.messages());
+        assertEquals(
+                messages.subList(0, messages.size() - 1),
+                plain.messages().subList(0, messages.size() - 1));
+        assertEquals(expectedProjection, plain.messages().get(plain.messages().size() - 1));
         var calls = new AtomicInteger();
         var prepared =
                 new HarnessContextBuilder(
@@ -439,7 +455,7 @@ class ContextPipelineV2Test {
                                         .get("context.covered_messages"))
                         .contains(notice.getId()));
         assertFalse(state.contextMutable().contains(projection));
-        assertEquals(projection, prepared.messages().get(prepared.messages().size() - 1));
+        assertEquals(expectedProjection, prepared.messages().get(prepared.messages().size() - 1));
     }
 
     @ParameterizedTest
@@ -457,7 +473,10 @@ class ContextPipelineV2Test {
                 0,
                 editedField.equals("content")
                         ? first.withContent(
-                                List.of(TextBlock.builder().text("Request-only edit").build()))
+                                List.of(
+                                        TextBlock.builder()
+                                                .text("Request-only edit ".repeat(120))
+                                                .build()))
                         : first.withMetadata(
                                 editedField.equals("metadata")
                                         ? Map.of("request-only", true)
@@ -508,12 +527,16 @@ class ContextPipelineV2Test {
     }
 
     @Test
-    void unserializableMetadataSkipsWritebackInsteadOfFailing() {
+    void editedViewWithUnserializableMetadataSkipsWritebackInsteadOfFailing() {
         var original = new ArrayList<>(history());
         original.set(0, original.get(0).withMetadata(Map.of("value", new Object())));
         var state = AgentState.builder().context(original).build();
+        // The view the compactor sees carries an edit and cannot be serialized to prove otherwise.
         var messages = new ArrayList<>(original);
-        messages.set(0, messages.get(0).withMetadata(original.get(0).getMetadata()));
+        messages.set(
+                2,
+                messages.get(2)
+                        .withContent(List.of(TextBlock.builder().text("continue now").build())));
         var calls = new AtomicInteger();
         var prepared =
                 new HarnessContextBuilder(
@@ -528,6 +551,32 @@ class ContextPipelineV2Test {
 
         assertEquals(1, calls.get());
         assertEquals(original, state.contextMutable());
+        assertNotEquals(messages, prepared.messages());
+    }
+
+    @Test
+    void unchangedViewWithUnserializableMetadataIsStillCommitted() {
+        var original = new ArrayList<>(history());
+        original.set(0, original.get(0).withMetadata(Map.of("value", new Object())));
+        var state = AgentState.builder().context(original).build();
+        var messages = new ArrayList<>(original);
+        messages.set(0, messages.get(0).withMetadata(original.get(0).getMetadata()));
+        var calls = new AtomicInteger();
+        var prepared =
+                new HarnessContextBuilder(
+                                ContextPolicy.defaults(), compactor(calls, () -> {}), null)
+                        .prepare(
+                                mock(Agent.class),
+                                RuntimeContext.builder().agentState(state).build(),
+                                new ModelCallInput(messages, List.of(), null, model(10000)),
+                                "unserializable-unchanged",
+                                Purpose.REASONING)
+                        .block();
+
+        // Content decides whether the view is unchanged, so metadata that cannot be serialized no
+        // longer blocks a writeback it does not affect.
+        assertEquals(1, calls.get());
+        assertNotEquals(original, state.contextMutable());
         assertNotEquals(messages, prepared.messages());
     }
 
