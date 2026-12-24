@@ -203,6 +203,8 @@ workspace/
 | `skillRepository(repo)` | 追加一个市场；可重复调用 |
 | `skillRepositories(list)` | 一次性替换所有市场 |
 | `projectGlobalSkillsDir(path)` | 启用项目全局目录；目录不存在则跳过 |
+| `disableSharedWorkspaceSkills()` | 关闭第 3 层共享目录 `workspace/skills/` 的自动注册。适用于已显式注册仓库来过滤或转换该目录的场景。共享同一工作区的子代理继承此设置，独立工作区仍加载各自的目录。 |
+| `disableDefaultWorkspaceSkills()` | 关闭第 4 层的用户隔离文件系统仓库。此选项与第 3 层相互独立。 |
 | `disableDynamicSkills()` | 关掉"每次推理前重新合并"，改成 build 时合并一次 |
 
 子 agent 自动继承父的市场列表和项目全局目录，不用重复配。

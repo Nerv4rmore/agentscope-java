@@ -203,6 +203,8 @@ Example: the team Git has a generic `code-reviewer`; the project's `workspace/sk
 | `skillRepository(repo)` | Append a marketplace; callable multiple times |
 | `skillRepositories(list)` | Replace all marketplaces at once |
 | `projectGlobalSkillsDir(path)` | Enable the project-global dir; skipped if missing |
+| `disableSharedWorkspaceSkills()` | Skip automatic registration of the shared `workspace/skills/` directory (layer 3). Use this when an explicit repository already filters or transforms that directory. Subagents sharing this workspace inherit the setting. Isolated workspaces keep their own directories. |
+| `disableDefaultWorkspaceSkills()` | Skip the per-user filesystem repository (layer 4). This setting is independent of layer 3. |
 | `disableDynamicSkills()` | Turn off "re-merge before each reasoning"; merge once at build |
 
 Subagents inherit the parent's marketplaces and project-global dir automatically.

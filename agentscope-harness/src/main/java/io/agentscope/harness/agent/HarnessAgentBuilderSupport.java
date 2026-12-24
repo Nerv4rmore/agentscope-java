@@ -319,6 +319,7 @@ final class HarnessAgentBuilderSupport {
         final var capturedToolsConfig = b.toolsConfigOverride;
         final var capturedSkillFilter = b.skillFilter;
         final var capturedPermissions = b.permissionContextOverride;
+        final var capturedDisableSharedSkills = b.disableSharedWorkspaceSkills;
         final var capturedDisableDefaultSkills = b.disableDefaultWorkspaceSkills;
         final var capturedSandboxSpec = b.sandboxFilesystemSpec;
         final var capturedRemoteSpec = b.remoteFilesystemSpec;
@@ -399,6 +400,7 @@ final class HarnessAgentBuilderSupport {
             if (capturedMemoryEnabled) sub.memory(capturedMemoryConfig);
 
             if (capturedPermissions != null) sub.permissionContext(capturedPermissions);
+            if (capturedDisableSharedSkills) sub.disableSharedWorkspaceSkills();
             if (capturedDisableDefaultSkills) sub.disableDefaultWorkspaceSkills();
             if (capturedSkillFilter != null) sub.skillFilter(capturedSkillFilter);
             capturedAdditionalContextFiles.forEach(sub::additionalContextFile);
@@ -482,6 +484,7 @@ final class HarnessAgentBuilderSupport {
         final var capturedToolsConfig = b.toolsConfigOverride;
         final var capturedSkillFilter = b.skillFilter;
         final var capturedPermissions = b.permissionContextOverride;
+        final var capturedDisableSharedSkills = b.disableSharedWorkspaceSkills;
         final var capturedDisableDefaultSkills = b.disableDefaultWorkspaceSkills;
         final var capturedSandboxSpec = b.sandboxFilesystemSpec;
         final var capturedRemoteSpec = b.remoteFilesystemSpec;
@@ -691,6 +694,9 @@ final class HarnessAgentBuilderSupport {
             }
 
             if (capturedPermissions != null) sub.permissionContext(capturedPermissions);
+            if (capturedDisableSharedSkills && decl.getWorkspaceMode() == WorkspaceMode.SHARED) {
+                sub.disableSharedWorkspaceSkills();
+            }
             if (capturedDisableDefaultSkills) sub.disableDefaultWorkspaceSkills();
             if (capturedSkillFilter != null) sub.skillFilter(capturedSkillFilter);
             List<String> skillAllowlist = decl.getSkills();
@@ -1053,7 +1059,7 @@ final class HarnessAgentBuilderSupport {
         ordered.addAll(b.skillRepositories);
 
         // Layer 3: workspace agent-shared directory.
-        Path workspaceSkillsDir = wsManager.getSkillsDir();
+        Path workspaceSkillsDir = b.disableSharedWorkspaceSkills ? null : wsManager.getSkillsDir();
         if (workspaceSkillsDir != null && Files.isDirectory(workspaceSkillsDir)) {
             try {
                 ordered.add(new FileSystemSkillRepository(workspaceSkillsDir));

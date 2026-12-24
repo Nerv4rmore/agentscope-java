@@ -1640,6 +1640,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
         boolean disableAtPathExpansion = false;
         boolean disableSubagents = false;
         boolean disableDynamicSkills = false;
+        boolean disableSharedWorkspaceSkills = false;
         boolean disableDefaultWorkspaceSkills = false;
         boolean disableDynamicSubagents = false;
         boolean disableToolsConfig = false;
@@ -2704,6 +2705,17 @@ public class HarnessAgent implements Agent, AutoCloseable {
         /** Disables dynamic per-call skill loading from the workspace filesystem. */
         public Builder disableDynamicSkills() {
             this.disableDynamicSkills = true;
+            return this;
+        }
+
+        /**
+         * Skips automatic registration of the shared {@code workspace/skills} directory (Layer 3).
+         * Use this when {@link #skillRepository(AgentSkillRepository)} already supplies a decorated
+         * view of that directory. Subagents sharing the workspace inherit this setting. Isolated
+         * workspaces and the per-user repository are unaffected.
+         */
+        public Builder disableSharedWorkspaceSkills() {
+            this.disableSharedWorkspaceSkills = true;
             return this;
         }
 
