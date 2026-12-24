@@ -421,6 +421,8 @@ By contrast, `next.apply(input).doOnNext(...)` inside `onAgent` observes **strea
 
 ### Final-answer gate (`onFinalAnswer`)
 
+To limit an implemented gate to specific calls, override `appliesToFinalAnswer(RuntimeContext ctx)`. For example, return `Boolean.TRUE.equals(ctx.get("reviewRequired", Boolean.class))` for an opt-in review. The framework evaluates this predicate once at call entry, before state-ready hooks. The default is `true`. Calls with no applicable gates keep live streaming. Tool and event hooks remain independent.
+
 Compliance review, PII redaction, format validation, fallback rewriting — they all want a look at the final answer *before* it ships. `onFinalAnswer` is that checkpoint: whenever an output is about to become this call's final answer, the gate middleware is consulted first and has the last word on what gets delivered.
 
 All three exits pass the gate — normal finish, the forced summary after maxIters, and a returnDirect short-circuit — distinguished by `input.finishReason()` (`FINAL_ANSWER` / `MAX_ITERATIONS` / `RETURN_DIRECT`). Stops requested by a hook or middleware — an acting stop included — never pass it, nor does the error summary the framework writes when the summary model itself fails. A returnDirect candidate is identifiable both by the input's finish reason and by the `TOOL_RETURN_DIRECT` generate reason on the candidate message itself — a gate that trusts its own tool code can skip such candidates by finish reason.

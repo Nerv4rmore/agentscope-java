@@ -945,8 +945,18 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     permissionEngineCache.computeIfAbsent(
                             slot, k -> new PermissionEngine(effectivePermissionContext));
         }
+        List<MiddlewareBase> gates = middlewaresAt(MiddlewareBase.ExtensionPoint.ON_FINAL_ANSWER);
         return new CallExecution(
-                loaded, loadedEngine, context.getUserId(), key.sessionId(), loadedVersion);
+                loaded,
+                loadedEngine,
+                context.getUserId(),
+                key.sessionId(),
+                loadedVersion,
+                gates.isEmpty()
+                        ? gates
+                        : gates.stream()
+                                .filter(gate -> gate.appliesToFinalAnswer(context))
+                                .toList());
     }
 
     // ==================== Config assembly helpers ====================
@@ -2770,9 +2780,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * per-call counters, guard, and projection. Owns the frozen chain (its working
          * data) and reaches every per-call service through the execution it holds.
          */
-        final FinalAnswerGateEngine finalAnswerGateEngine =
-                new FinalAnswerGateEngine(
-                        middlewaresAt(MiddlewareBase.ExtensionPoint.ON_FINAL_ANSWER), this);
+        final FinalAnswerGateEngine finalAnswerGateEngine;
 
         /** Placeholder sentence written to the tool_result of a returnDirect tool. */
         private static final String RETURN_DIRECT_PLACEHOLDER =
@@ -2787,8 +2795,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 PermissionEngine permissionEngine,
                 String userId,
                 String sessionId,
-                long loadedVersion) {
+                long loadedVersion,
+                List<MiddlewareBase> gates) {
             this.state = state;
+            this.finalAnswerGateEngine = new FinalAnswerGateEngine(gates, this);
             this.permissionEngine = permissionEngine;
             this.userId = userId;
             this.sessionId = sessionId;

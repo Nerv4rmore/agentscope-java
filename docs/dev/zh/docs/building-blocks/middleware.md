@@ -421,6 +421,8 @@ public class EventObservationMiddleware implements MiddlewareBase {
 
 ### 最终答案门禁（`onFinalAnswer`）
 
+已实现门禁的中间件可覆盖 `appliesToFinalAnswer(RuntimeContext ctx)`，仅对指定调用生效。例如，返回 `Boolean.TRUE.equals(ctx.get("reviewRequired", Boolean.class))` 可按请求启用复核。框架在每次调用入口、状态就绪钩子之前判断一次，默认值为 `true`。没有适用门禁的调用保留实时流式输出。工具和事件钩子独立生效。
+
 合规审查、PII 脱敏、格式校验、兜底改写——都想在最终答案**交付之前**过目。`onFinalAnswer` 就是这道关卡：每当一个输出即将成为本次调用的最终答案，门禁 middleware 会被先行问询，并对「交付什么」持有终审权。
 
 三个出口都会过门禁——正常结束、maxIters 之后的强制摘要、以及 returnDirect 直出——通过 `input.finishReason()` 区分（`FINAL_ANSWER` / `MAX_ITERATIONS` / `RETURN_DIRECT`）。钩子或中间件请求的停止（含 acting 停止）从不过门禁，摘要模型自身失败时框架写出的错误摘要也不过。returnDirect 候选既可由入参的 finish reason 识别，也可由候选消息自身的 `TOOL_RETURN_DIRECT` 生成原因识别——信任自己工具代码的门可以按出口直接放行。

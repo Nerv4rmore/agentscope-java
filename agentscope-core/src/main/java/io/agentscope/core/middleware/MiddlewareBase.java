@@ -327,6 +327,16 @@ public interface MiddlewareBase {
     default void onAgentEvent(Agent agent, RuntimeContext ctx, AgentEvent event) {}
 
     /**
+     * Selects this registered final-answer gate once at call entry, before live content
+     * can stream. Use only request attributes already present on the context. The decision
+     * is fixed across reasoning rounds and retries. Existing gates apply to every call.
+     * This predicate alone does not register a gate or affect any other extension point.
+     */
+    default boolean appliesToFinalAnswer(RuntimeContext ctx) {
+        return true;
+    }
+
+    /**
      * Decide whether an output becomes this call's final answer — the last word
      * on what gets delivered. Consulted at every final-answer exit (normal
      * finish, the forced summary after {@code maxIters}, and the
@@ -340,7 +350,7 @@ public interface MiddlewareBase {
      * Cross-round state belongs in {@link RuntimeContext} attributes.
      *
      * <p>This is a <b>mode-switching point</b>: the moment any middleware
-     * participates here, the agent switches to certified delivery — live text
+     * participates here and applies to this call, the agent switches to certified delivery — live text
      * and thinking of every round are withheld from the public stream, and
      * only the chain-certified content is projected after the verdict. The
      * tool-result content of a returnDirect-bound batch is withheld too (its
