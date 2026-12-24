@@ -51,8 +51,14 @@ public class OpenAIResponsesFormatter
 
     private final ResponsesMessageConverter messageConverter;
     private final ResponsesResponseParser responseParser;
+    private final boolean deduplicateSystemInstructions;
 
     public OpenAIResponsesFormatter() {
+        this(false);
+    }
+
+    public OpenAIResponsesFormatter(boolean deduplicateSystemInstructions) {
+        this.deduplicateSystemInstructions = deduplicateSystemInstructions;
         this.messageConverter =
                 new ResponsesMessageConverter(
                         this::extractTextContent, this::convertToolResultToString);
@@ -69,12 +75,9 @@ public class OpenAIResponsesFormatter
     }
 
     /**
-     * Format messages into a structured input: extract the first system message as
-     * {@code instructions}, and convert all messages to input items.
-     *
-     * <p>The Responses API convention is to pass the system prompt via {@code instructions}
-     * rather than as a message in the {@code input} array. If there is no system message,
-     * instructions will be null.
+     * Extract the first system message as {@code instructions}. In deduplication mode only
+     * that message is omitted from {@code input}, and only if the model will send instructions.
+     * Later system messages remain in their original positions, even if their text matches.
      *
      * @param msgs the conversation messages
      * @return a result containing the instructions string and the input items list
@@ -85,6 +88,9 @@ public class OpenAIResponsesFormatter
         for (Msg msg : msgs) {
             if (msg.getRole() == MsgRole.SYSTEM && instructions == null) {
                 instructions = extractTextContent(msg);
+                if (deduplicateSystemInstructions && !instructions.isBlank()) {
+                    continue;
+                }
             }
             inputItems.addAll(messageConverter.convertToItems(msg));
         }

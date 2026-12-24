@@ -275,6 +275,7 @@ A **Chat Model** is the LLM driving conversation and tool calling, with input an
 | Provider | Class | Notes |
 |----------|-------|-------|
 | OpenAI | `OpenAIChatModel` | Chat Completions API; works with vLLM and OpenAI-compatible endpoints (DeepSeek, Kimi, …) |
+| OpenAI | `OpenAIResponsesModel` | For Responses gateways that honor `instructions`, use `.deduplicateSystemInstructions(true)` on the builder to send the first system message once if it has nonblank text. The default keeps the developer copy for compatibility. Later system messages retain their positions. |
 | OpenAI Official | `OpenAIResponsesChatModel` | Responses API via official SDK; reasoning, structured output |
 | Anthropic | `AnthropicChatModel` | Claude models; prompt caching and thinking |
 | DashScope | `DashScopeChatModel` | Qwen models; multi-modal (vision/audio/video), reasoning |

@@ -266,6 +266,7 @@ Model model = ModelRegistry.resolve("openai:gpt-4.1-mini", context);
 | 提供商 | 模型类 | 说明 |
 |--------|--------|------|
 | OpenAI | `OpenAIChatModel` | Chat Completions API，兼容 vLLM 与 OpenAI 兼容端点（含 DeepSeek、Kimi 等） |
+| OpenAI | `OpenAIResponsesModel` | 当 Responses 网关支持 `instructions` 时，可在构建器上设置 `.deduplicateSystemInstructions(true)`。第一条系统消息有有效文本时仅发送一次，后续系统消息保留原位置。默认保留 developer 副本以兼容已有网关。 |
 | OpenAI Official | `OpenAIResponsesChatModel` | Responses API（官方 SDK）；推理、结构化输出 |
 | Anthropic | `AnthropicChatModel` | Claude 模型，支持 prompt 缓存与 thinking |
 | DashScope | `DashScopeChatModel` | Qwen 模型，多模态（视觉/音频/视频）、推理 |

@@ -195,6 +195,7 @@ public class OpenAIResponsesModel extends ChatModelBase {
         private HttpTransport httpTransport;
         private ProxyConfig proxyConfig;
         private int contextWindowSize = -1;
+        private boolean deduplicateSystemInstructions;
 
         public Builder apiKey(String apiKey) {
             this.apiKey = apiKey;
@@ -241,6 +242,15 @@ public class OpenAIResponsesModel extends ChatModelBase {
             return this;
         }
 
+        /**
+         * Send the first system message only as instructions when the endpoint supports it.
+         * Defaults to false for gateways that rely on the developer message in input.
+         */
+        public Builder deduplicateSystemInstructions(boolean enabled) {
+            this.deduplicateSystemInstructions = enabled;
+            return this;
+        }
+
         public OpenAIResponsesModel build() {
             Objects.requireNonNull(modelName, "modelName must be set");
 
@@ -266,7 +276,8 @@ public class OpenAIResponsesModel extends ChatModelBase {
 
             HttpTransport transport = resolveTransport();
             ResponsesClient client = new ResponsesClient(transport);
-            OpenAIResponsesFormatter fmt = new OpenAIResponsesFormatter();
+            OpenAIResponsesFormatter fmt =
+                    new OpenAIResponsesFormatter(deduplicateSystemInstructions);
 
             OpenAIResponsesModel model = new OpenAIResponsesModel(client, fmt, effectiveOptions);
             model.setContextWindowSize(
