@@ -15,6 +15,7 @@
  */
 package io.agentscope.extensions.model.openai;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.model.ChatModelBase;
 import io.agentscope.core.model.ChatResponse;
@@ -28,10 +29,14 @@ import io.agentscope.core.model.transport.HttpTransportConfig;
 import io.agentscope.core.model.transport.HttpTransportFactory;
 import io.agentscope.core.model.transport.OkHttpTransport;
 import io.agentscope.core.model.transport.ProxyConfig;
+import io.agentscope.core.util.JsonException;
+import io.agentscope.core.util.JsonUtils;
 import io.agentscope.extensions.model.openai.dto.ResponsesInputItem;
 import io.agentscope.extensions.model.openai.dto.ResponsesRequest;
 import io.agentscope.extensions.model.openai.dto.ResponsesResponse;
+import io.agentscope.extensions.model.openai.exception.OpenAIException;
 import io.agentscope.extensions.model.openai.formatter.OpenAIResponsesFormatter;
+import io.agentscope.extensions.model.openai.formatter.OpenAIResponsesFormatter.FormattedInput;
 import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
@@ -57,7 +62,7 @@ import reactor.core.scheduler.Schedulers;
  *   <li>Compatible with OpenAI official and OpenRouter (drop-in compatible)</li>
  * </ul>
  *
- * <p>System messages are extracted as the request's {@code instructions} field; all other
+ * <p>By default, the first system message is extracted as the request's {@code instructions} field; all other
  * messages are converted to the {@code input} array.
  */
 public class OpenAIResponsesModel extends ChatModelBase {
@@ -67,6 +72,7 @@ public class OpenAIResponsesModel extends ChatModelBase {
     private final ResponsesClient client;
     private final OpenAIResponsesFormatter formatter;
     private final GenerateOptions configuredOptions;
+    private volatile boolean breakpointsRejected;
 
     private OpenAIResponsesModel(
             ResponsesClient client,
@@ -98,6 +104,68 @@ public class OpenAIResponsesModel extends ChatModelBase {
                     "modelName must be specified in GenerateOptions or configured in builder");
         }
 
+        FormattedInput original = formatter.formatWithInstructions(messages);
+        FormattedInput cached =
+                messages.isEmpty() || breakpointsRejected
+                        ? original
+                        : formatter.withSystemCachePrefix(messages.get(0), original);
+        if (cached == original) return send(original, tools, effectiveOptions);
+
+        // Only retry a rejected request before any model output. Never replay a partial answer
+        // or a tool call. Remember incompatibility for the lifetime of this model client.
+        return Flux.defer(
+                () -> {
+                    if (breakpointsRejected) return send(original, tools, effectiveOptions);
+                    return send(cached, tools, effectiveOptions)
+                            .switchOnFirst(
+                                    (signal, flux) -> {
+                                        if (!signal.isOnError()
+                                                || !rejectedBreakpoint(signal.getThrowable()))
+                                            return flux;
+                                        breakpointsRejected = true;
+                                        log.warn(
+                                                "Responses endpoint rejected"
+                                                        + " prompt_cache_breakpoint; reverting to"
+                                                        + " instructions");
+                                        return send(original, tools, effectiveOptions);
+                                    });
+                });
+    }
+
+    private static boolean rejectedBreakpoint(Throwable failure) {
+        Throwable cause = failure instanceof ModelException ? failure.getCause() : failure;
+        if (!(cause instanceof OpenAIException error)) return false;
+        Integer status = error.getStatusCode();
+        if (status == null || (status != 400 && status != 422)) return false;
+        String body = error.getResponseBody();
+        String field = "prompt_cache_breakpoint";
+        if (body == null || !body.contains(field)) return false;
+        // Validation errors can echo the whole request. Only inspect the error's parameter,
+        // diagnostic or field path, never echoed input, when disabling a feature for the client.
+        if (!body.contains("{")) return true;
+        try {
+            JsonNode root = JsonUtils.getJsonCodec().fromJson(body, JsonNode.class);
+            if (root == null) return false;
+            JsonNode problem = root.path("error");
+            if (problem.isMissingNode()) problem = root;
+            if (problem.asText("").contains(field)
+                    || problem.path("param").asText("").contains(field)
+                    || problem.path("message").asText("").contains(field)) return true;
+            JsonNode details = root.path("detail");
+            if (details.asText("").contains(field)) return true;
+            for (JsonNode detail : details) {
+                for (JsonNode segment : detail.path("loc")) {
+                    if (field.equals(segment.asText())) return true;
+                }
+            }
+        } catch (JsonException ignored) {
+            // Preserve the provider error if the rejection cannot be attributed to a breakpoint.
+        }
+        return false;
+    }
+
+    private Flux<ChatResponse> send(
+            FormattedInput formatted, List<ToolSchema> tools, GenerateOptions effectiveOptions) {
         String modelName = effectiveOptions.getModelName();
         log.debug("OpenAI Responses API call: model={}", modelName);
 
@@ -109,9 +177,6 @@ public class OpenAIResponsesModel extends ChatModelBase {
 
         Instant start = Instant.now();
 
-        // Format messages: extract instructions (first system message), convert rest to input items
-        OpenAIResponsesFormatter.FormattedInput formatted =
-                formatter.formatWithInstructions(messages);
         String instructions = formatted.instructions();
         List<ResponsesInputItem> inputItems = formatted.inputItems();
 
@@ -196,6 +261,8 @@ public class OpenAIResponsesModel extends ChatModelBase {
         private ProxyConfig proxyConfig;
         private int contextWindowSize = -1;
         private boolean deduplicateSystemInstructions;
+        private String cacheableSystemPrefix;
+        private boolean includeCacheUsage;
 
         public Builder apiKey(String apiKey) {
             this.apiKey = apiKey;
@@ -251,6 +318,18 @@ public class OpenAIResponsesModel extends ChatModelBase {
             return this;
         }
 
+        /** Opt in to explicit developer content breakpoints on compatible Responses endpoints. */
+        public Builder cacheableSystemPrefix(String prefix) {
+            this.cacheableSystemPrefix = prefix;
+            return this;
+        }
+
+        /** Forward validated Responses cache details to ChatUsage for cache-aware accounting. */
+        public Builder includeCacheUsage(boolean enabled) {
+            this.includeCacheUsage = enabled;
+            return this;
+        }
+
         public OpenAIResponsesModel build() {
             Objects.requireNonNull(modelName, "modelName must be set");
 
@@ -277,7 +356,10 @@ public class OpenAIResponsesModel extends ChatModelBase {
             HttpTransport transport = resolveTransport();
             ResponsesClient client = new ResponsesClient(transport);
             OpenAIResponsesFormatter fmt =
-                    new OpenAIResponsesFormatter(deduplicateSystemInstructions);
+                    new OpenAIResponsesFormatter(
+                            deduplicateSystemInstructions,
+                            cacheableSystemPrefix,
+                            includeCacheUsage);
 
             OpenAIResponsesModel model = new OpenAIResponsesModel(client, fmt, effectiveOptions);
             model.setContextWindowSize(

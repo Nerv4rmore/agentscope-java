@@ -17,6 +17,7 @@ package io.agentscope.extensions.model.openai.dto;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.databind.JsonNode;
 
 /**
  * Token usage statistics for the OpenAI Responses API.
@@ -51,6 +52,10 @@ public class ResponsesUsage {
     @JsonProperty("total_tokens")
     private Integer totalTokens;
 
+    /** Keep optional provider-specific counters uncoerced. Invalid details must not fail a turn. */
+    @JsonProperty("input_tokens_details")
+    private JsonNode inputTokensDetails;
+
     /** Detailed breakdown of output tokens (optional). */
     @JsonProperty("output_tokens_details")
     private OutputTokensDetails outputTokensDetails;
@@ -79,6 +84,14 @@ public class ResponsesUsage {
 
     public void setTotalTokens(Integer totalTokens) {
         this.totalTokens = totalTokens;
+    }
+
+    public JsonNode getInputTokensDetails() {
+        return inputTokensDetails;
+    }
+
+    public void setInputTokensDetails(JsonNode inputTokensDetails) {
+        this.inputTokensDetails = inputTokensDetails;
     }
 
     public OutputTokensDetails getOutputTokensDetails() {

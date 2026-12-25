@@ -52,17 +52,26 @@ public class OpenAIResponsesFormatter
     private final ResponsesMessageConverter messageConverter;
     private final ResponsesResponseParser responseParser;
     private final boolean deduplicateSystemInstructions;
+    private final String cacheableSystemPrefix;
 
     public OpenAIResponsesFormatter() {
         this(false);
     }
 
     public OpenAIResponsesFormatter(boolean deduplicateSystemInstructions) {
+        this(deduplicateSystemInstructions, null, false);
+    }
+
+    public OpenAIResponsesFormatter(
+            boolean deduplicateSystemInstructions,
+            String cacheableSystemPrefix,
+            boolean includeCacheUsage) {
         this.deduplicateSystemInstructions = deduplicateSystemInstructions;
+        this.cacheableSystemPrefix = cacheableSystemPrefix;
         this.messageConverter =
                 new ResponsesMessageConverter(
                         this::extractTextContent, this::convertToolResultToString);
-        this.responseParser = new ResponsesResponseParser();
+        this.responseParser = new ResponsesResponseParser(includeCacheUsage);
     }
 
     @Override
@@ -95,6 +104,45 @@ public class OpenAIResponsesFormatter
             inputItems.addAll(messageConverter.convertToItems(msg));
         }
         return new FormattedInput(instructions, inputItems);
+    }
+
+    /**
+     * Move a single leading instruction to a developer item when explicit breakpoints are enabled.
+     * Return the original object otherwise. Keep the original input untouched for older gateways.
+     */
+    public FormattedInput withSystemCachePrefix(Msg first, FormattedInput original) {
+        if (!deduplicateSystemInstructions
+                || cacheableSystemPrefix == null
+                || original.instructions() == null
+                || original.instructions().isBlank()) {
+            return original;
+        }
+        SystemCachePrefix split =
+                SystemCachePrefix.match(first, original.instructions(), cacheableSystemPrefix);
+        if (split == null) return original;
+
+        List<Map<String, Object>> parts = new ArrayList<>();
+        for (String text : split.prefixes()) {
+            parts.add(
+                    Map.of(
+                            "type",
+                            "input_text",
+                            "text",
+                            text,
+                            "prompt_cache_breakpoint",
+                            Map.of("mode", "explicit")));
+        }
+        if (!split.tail().isEmpty()) {
+            parts.add(Map.of("type", "input_text", "text", split.tail()));
+        }
+        ResponsesInputItem item = new ResponsesInputItem();
+        item.setType("message");
+        item.setRole("developer");
+        item.setContent(parts);
+        List<ResponsesInputItem> items = new ArrayList<>(original.inputItems().size() + 1);
+        items.add(item);
+        items.addAll(original.inputItems());
+        return new FormattedInput(null, items);
     }
 
     @Override
@@ -176,8 +224,8 @@ public class OpenAIResponsesFormatter
         // 截断策略：上下文超窗口时自动从对话开头丢弃旧消息，避免 400 报错
         request.setTruncation("auto");
 
-        // Prompt caching：gpt-5.6 及之后模型支持，implicit 模式让 OpenAI 自动创建缓存断点，
-        // 缓存命中时输入 token 半价计费。cache_key 用模型名分桶，同模型同系统提示词的请求共享缓存。
+        // Keep automatic conversation breakpoints alongside optional explicit prefix markers.
+        // On GPT-5.6+ the key separates cache accounting. Retain the existing model-level key.
         String modelName =
                 getOptionOrDefault(options, defaultOptions, GenerateOptions::getModelName);
         if (modelName != null && !modelName.isBlank()) {

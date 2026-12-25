@@ -27,6 +27,7 @@ import io.agentscope.extensions.model.openai.dto.OpenAIMessage;
 import io.agentscope.extensions.model.openai.dto.OpenAIRequest;
 import io.agentscope.extensions.model.openai.dto.OpenAIResponse;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -213,6 +214,14 @@ public abstract class OpenAIBaseFormatter
 
     static void applyAutomaticCacheControl(
             List<OpenAIMessage> messages, List<Boolean> cacheDirectives, GenerateOptions options) {
+        applyAutomaticCacheControl(messages, cacheDirectives, options, null);
+    }
+
+    static void applyAutomaticCacheControl(
+            List<OpenAIMessage> messages,
+            List<Boolean> cacheDirectives,
+            GenerateOptions options,
+            SystemCachePrefix prefix) {
         if (messages == null
                 || messages.isEmpty()
                 || options == null
@@ -261,11 +270,30 @@ public abstract class OpenAIBaseFormatter
             }
         }
 
+        boolean spareSlot = markerCount + candidates.size() < MAX_CACHE_MARKERS;
         for (Integer index : candidates) {
             if (markerCount >= MAX_CACHE_MARKERS) {
                 break;
             }
-            setCacheControlOnContent(messages.get(index));
+            if (index == 0 && prefix != null) {
+                // Allocate the existing system slot to the shared prefix. Add a session
+                // breakpoint only if every other original candidate still has a slot.
+                List<OpenAIContentPart> parts = new ArrayList<>();
+                for (String text : prefix.prefixes()) {
+                    OpenAIContentPart part = OpenAIContentPart.text(text);
+                    if (parts.isEmpty() || spareSlot) {
+                        part.setCacheControl(EPHEMERAL_CACHE_CONTROL);
+                    }
+                    parts.add(part);
+                }
+                if (!prefix.tail().isEmpty()) {
+                    parts.add(OpenAIContentPart.text(prefix.tail()));
+                }
+                messages.get(index).setContent(parts);
+                if (spareSlot && prefix.prefixes().size() > 1) markerCount++;
+            } else {
+                setCacheControlOnContent(messages.get(index));
+            }
             markerCount++;
         }
     }

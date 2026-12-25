@@ -16,6 +16,7 @@
 package io.agentscope.extensions.model.openai.formatter;
 
 import io.agentscope.core.formatter.ResponseFormat;
+import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ModelProvenance;
@@ -47,9 +48,15 @@ import org.slf4j.LoggerFactory;
 public class OpenAIChatFormatter extends OpenAIBaseFormatter {
 
     private static final Logger log = LoggerFactory.getLogger(OpenAIChatFormatter.class);
+    private final String cacheableSystemPrefix;
 
     public OpenAIChatFormatter() {
-        super();
+        this(null);
+    }
+
+    /** Restrict automatic system breakpoints to a known prefix on cache-enabled tiers. */
+    public OpenAIChatFormatter(String cacheableSystemPrefix) {
+        this.cacheableSystemPrefix = cacheableSystemPrefix;
     }
 
     @Override
@@ -62,6 +69,7 @@ public class OpenAIChatFormatter extends OpenAIBaseFormatter {
         msgs = expandToolResults(msgs);
         List<OpenAIMessage> result = new ArrayList<>();
         List<Boolean> cacheDirectives = new ArrayList<>();
+        SystemCachePrefix prefix = null;
         int resetIndex = ModelProvenance.lastReasoningReplayResetIndex(msgs);
         for (int i = 0; i < msgs.size(); i++) {
             Msg msg = msgs.get(i);
@@ -70,10 +78,29 @@ public class OpenAIChatFormatter extends OpenAIBaseFormatter {
                 OpenAIReasoningReplayPolicy.applyOutboundPolicy(
                         msg, openAIMsg, options, i < resetIndex);
                 result.add(openAIMsg);
-                cacheDirectives.add(cacheControlDirective(msg));
+                Boolean directive = cacheControlDirective(msg);
+                if (i == 0
+                        && cacheableSystemPrefix != null
+                        && options != null
+                        && Boolean.TRUE.equals(options.getCacheControl())
+                        && directive == null
+                        && "system".equals(openAIMsg.getRole())
+                        && openAIMsg.getContent() instanceof String text) {
+                    Map<String, Object> metadata = msg.getMetadata();
+                    Object blocks =
+                            metadata == null
+                                    ? null
+                                    : metadata.get(MessageMetadataKeys.SYSTEM_CACHE_PREFIX_BLOCKS);
+                    if (Integer.valueOf(0).equals(blocks)) {
+                        directive = false;
+                    } else {
+                        prefix = SystemCachePrefix.match(msg, text, cacheableSystemPrefix);
+                    }
+                }
+                cacheDirectives.add(directive);
             }
         }
-        applyAutomaticCacheControl(result, cacheDirectives, options);
+        applyAutomaticCacheControl(result, cacheDirectives, options, prefix);
         return result;
     }
 

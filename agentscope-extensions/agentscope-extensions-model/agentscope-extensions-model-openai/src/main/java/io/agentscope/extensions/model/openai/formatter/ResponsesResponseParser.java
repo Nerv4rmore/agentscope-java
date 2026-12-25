@@ -15,6 +15,7 @@
  */
 package io.agentscope.extensions.model.openai.formatter;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ThinkingBlock;
@@ -66,6 +67,15 @@ import org.slf4j.LoggerFactory;
 public class ResponsesResponseParser {
 
     private static final Logger log = LoggerFactory.getLogger(ResponsesResponseParser.class);
+    private final boolean includeCacheUsage;
+
+    public ResponsesResponseParser() {
+        this(false);
+    }
+
+    public ResponsesResponseParser(boolean includeCacheUsage) {
+        this.includeCacheUsage = includeCacheUsage;
+    }
 
     /** Placeholder name for streaming tool-call argument fragments. */
     protected static final String FRAGMENT_PLACEHOLDER = "__fragment__";
@@ -351,11 +361,26 @@ public class ResponsesResponseParser {
                         : 0.0;
         int inputTokens = usage.getInputTokens() != null ? usage.getInputTokens() : 0;
         int outputTokens = usage.getOutputTokens() != null ? usage.getOutputTokens() : 0;
-        return ChatUsage.builder()
-                .inputTokens(inputTokens)
-                .outputTokens(outputTokens)
-                .time(elapsed)
-                .build();
+        ChatUsage.Builder result =
+                ChatUsage.builder()
+                        .inputTokens(inputTokens)
+                        .outputTokens(outputTokens)
+                        .time(elapsed);
+        JsonNode details = usage.getInputTokensDetails();
+        if (includeCacheUsage && details != null && details.isObject()) {
+            int read = cacheCount(details.path("cached_tokens"));
+            int written = cacheCount(details.path("cache_write_tokens"));
+            // Both are disjoint subsets of input_tokens. Never add them to total input.
+            if (read >= 0 && written >= 0 && (long) read + written <= inputTokens) {
+                result.cachedTokens(read).cacheCreationTokens(written);
+            }
+        }
+        return result.build();
+    }
+
+    private static int cacheCount(JsonNode field) {
+        if (field.isMissingNode()) return 0;
+        return field.isIntegralNumber() && field.canConvertToInt() ? field.intValue() : -1;
     }
 
     private OpenAIException buildErrorException(ResponsesResponse response) {
