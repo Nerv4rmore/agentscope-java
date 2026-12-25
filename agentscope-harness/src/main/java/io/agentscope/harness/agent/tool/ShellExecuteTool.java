@@ -116,11 +116,11 @@ public class ShellExecuteTool {
             String wd = workingDirectory.strip();
             if (wd.startsWith("/") || wd.startsWith("~") || wd.contains("..")) {
                 return ToolResultBlock.error(
-                        "working_directory must be a relative path within the workspace (absolute"
-                            + " paths, '~', and '..' are not allowed). Commands already run in the"
-                            + " session working directory, so omit working_directory (or use"
-                            + " '.').")
-                    .withMetadata(ToolErrorMetadata.of(ToolErrorKind.INVALID_ARGUMENT));
+                                "working_directory must be a relative path within the workspace"
+                                    + " (absolute paths, '~', and '..' are not allowed). Commands"
+                                    + " already run in the session working directory, so omit"
+                                    + " working_directory (or use '.').")
+                        .withMetadata(ToolErrorMetadata.of(ToolErrorKind.INVALID_ARGUMENT));
             }
             effectiveCommand =
                     commandWithWorkingDirectory(
@@ -135,7 +135,8 @@ public class ShellExecuteTool {
             return ToolResultBlock.error("timeout must be a positive number of seconds.")
                     .withMetadata(ToolErrorMetadata.of(ToolErrorKind.INVALID_ARGUMENT));
         }
-        int timeoutSeconds = timeout == null ? DEFAULT_TIMEOUT_SECONDS : Math.min(timeout, MAX_TIMEOUT_SECONDS);
+        int timeoutSeconds =
+                timeout == null ? DEFAULT_TIMEOUT_SECONDS : Math.min(timeout, MAX_TIMEOUT_SECONDS);
         ExecuteResponse result = sandbox.execute(runtimeContext, effectiveCommand, timeoutSeconds);
 
         StringBuilder sb = new StringBuilder();
@@ -398,6 +399,12 @@ public class ShellExecuteTool {
 
     static String commandWithWorkingDirectory(
             String workingDirectory, String command, boolean windows) {
+        // Keep the original command visible to backends that handle bare commands such as wait.
+        if (".".equals(workingDirectory)
+                || "./".equals(workingDirectory)
+                || (windows && ".\\".equals(workingDirectory))) {
+            return command;
+        }
         if (windows) {
             return "cd /d \"" + workingDirectory.replace("\"", "\"\"") + "\" && " + command;
         }
