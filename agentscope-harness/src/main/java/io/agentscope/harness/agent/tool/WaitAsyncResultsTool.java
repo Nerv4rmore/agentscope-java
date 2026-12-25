@@ -192,44 +192,28 @@ public class WaitAsyncResultsTool {
             name = "wait_async_results",
             timeoutManaged = true,
             description =
-                    "Wait for background async tool, subagent, or teammate results. "
-                            + "Prefer barrier mode: task_ids waits until those specific tasks are "
-                            + "all terminal and returns their results in this tool output; "
-                            + "wait_all=true waits for the snapshot of currently running tasks "
-                            + "(tasks created while waiting are not added) and also returns their "
-                            + "results. "
-                            + "Without task_ids and without wait_all, this is legacy inbox-any "
-                            + "mode: returns when ANY inbox message arrives — not wait-all. For "
-                            + "must-collect-all groups use task_ids or wait_all=true. "
-                            + "Also covers AgentTeams teammate work via the external-work probe. "
-                            + "Max timeout is 120 seconds. "
-                            + "If you have already waited without results, use task_list or "
-                            + "task_output(block=false) to check status instead of waiting again.",
+                    "Wait for background async tool, subagent or teammate results. Prefer task_ids"
+                            + " or wait_all=true to collect all results or time out. Otherwise ANY"
+                            + " inbox message ends the wait. After an empty wait check task_list or"
+                            + " task_output(block=false) before waiting again.",
             readOnly = true)
     public ToolResultBlock waitForResults(
             @ToolParam(
                             name = "timeout_seconds",
-                            description =
-                                    "Maximum seconds to wait. Default 60, max 120. "
-                                            + "Values above 120 are clamped.")
+                            description = "Wait seconds (default 60, clamped to 120).")
                     Integer timeoutSeconds,
             @ToolParam(
                             name = "task_ids",
                             description =
-                                    "Optional comma-separated task IDs to wait for. When set, the "
-                                            + "tool returns only after all listed tasks are "
-                                            + "terminal (or timeout), and embeds each task's "
-                                            + "result in the response.",
+                                    "Comma-separated task IDs. Wait for all listed tasks to finish"
+                                            + " and return their results.",
                             required = false)
                     String taskIds,
             @ToolParam(
                             name = "wait_all",
                             description =
-                                    "Optional barrier mode. When true and task_ids is empty, wait"
-                                        + " for the snapshot of currently non-terminal tasks in"
-                                        + " this session and embed their results. Tasks created"
-                                        + " later are not added to the wait set. Not the same as"
-                                        + " legacy no-arg inbox-any wait.",
+                                    "If true without task_ids, collect results for all unfinished"
+                                        + " session tasks as of this call, excluding later tasks.",
                             required = false)
                     Boolean waitAll,
             RuntimeContext runtimeContext) {

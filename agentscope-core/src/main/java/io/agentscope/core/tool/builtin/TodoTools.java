@@ -57,26 +57,12 @@ public class TodoTools {
 
     private static final String DESCRIPTION =
             """
-            Replace the session's task list. Pass the COMPLETE updated list every call.
-            Track explicit user requests for a checklist, independent deliverables, complex
-            milestones and coordinated work. Maintain existing plans as requirements change.
-            Skip a new list for a routine workflow such as generating, checking and delivering
-            one file. Count meaningful milestones, never individual tool calls.
-
-            ## States
-            - pending     — not started
-            - in_progress — actively working (exactly ONE at a time)
-            - completed   — finished successfully
-
-            ## Rules
-            - Update on real transitions. Combine a verified completion and the next start.
-            - Mark completed only after the work is actually done, including any required
-              verification — never based on intent.
-            - Keep exactly one task in_progress while work remains.
-            - If blocked or partial, keep the task in_progress and add a follow-up todo describing
-              the blocker.
-            - Items must be specific and actionable; break large work into smaller steps.
-            - To drop a task that is no longer needed, simply omit it from the list.
+            Track requested checklists, independent deliverables, complex milestones or coordinated
+            work. Maintain existing plans. Skip new lists for routine single-file workflows.
+            Use actionable steps, never individual tool calls. Update on real transitions.
+            Keep unstarted tasks pending and exactly one in_progress while work remains.
+            Mark completed only after success and required verification. Combine completion and
+            next start. Keep partial or blocked work in_progress and add a follow-up for the blocker.
             """;
 
     /**
@@ -95,8 +81,7 @@ public class TodoTools {
             @ToolParam(
                             name = "todos",
                             description =
-                                    "The COMPLETE updated todo list. Replaces the existing list"
-                                            + " entirely.")
+                                    "COMPLETE replacement task list. Omitted items are removed.")
                     List<TodoItem> todos,
             AgentState state) {
         return writeTodos(todos, state, false);

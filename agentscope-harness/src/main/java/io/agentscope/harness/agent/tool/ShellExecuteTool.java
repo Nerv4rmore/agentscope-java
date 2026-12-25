@@ -77,16 +77,12 @@ public class ShellExecuteTool {
      */
     @Tool(
             description =
-                    "Execute a command using the configured execution environment's shell. Use for"
-                        + " git, builds, tests, and other terminal operations. Returns combined"
-                        + " output and exit code. Each call starts a new shell; working directory"
+                    "Execute a command in the environment's shell (git, builds, tests). Returns"
+                        + " combined output and exit code. Each call starts a new shell. Directory"
                         + " and environment changes are scoped to that call. Prefer dedicated file"
-                        + " tools when they support the operation; use shell for other operations."
-                        + " The call waits up to 'timeout' seconds (default 30, max 600). Some"
-                        + " backends only stop waiting at timeout and leave the process running;"
-                        + " never assume a timeout killed it. For long-running work, use the"
-                        + " environment's background execution and save output and completion"
-                        + " status to files so later calls can retrieve them.")
+                        + " tools when they support the operation. A timeout may leave the process"
+                        + " running. For long jobs use background execution and save output and"
+                        + " completion status to files.")
     public ToolResultBlock execute(
             RuntimeContext runtimeContext,
             @ToolParam(name = "command", description = "Command in the environment's shell syntax")
@@ -94,20 +90,13 @@ public class ShellExecuteTool {
             @ToolParam(
                             name = "working_directory",
                             description =
-                                    "Working directory for this command only, relative to the"
-                                        + " shell's starting directory (optional). Omit this for"
-                                        + " the common case. Absolute paths, '~' and '..' are"
-                                        + " rejected.",
+                                    "For this command only, relative to the shell's starting"
+                                            + " directory. No absolute paths, '~' or '..'.",
                             required = false)
                     String workingDirectory,
             @ToolParam(
                             name = "timeout",
-                            description =
-                                    "Seconds this call waits for the command to finish (default:"
-                                        + " 30, max: 600). Raise it when the command needs longer."
-                                        + " A timeout may leave the process running; use the"
-                                        + " environment's background execution for open-ended"
-                                        + " work.",
+                            description = "Seconds to wait (default: 30, max: 600).",
                             required = false)
                     Integer timeout) {
         ToolResultBlock placeholderError =

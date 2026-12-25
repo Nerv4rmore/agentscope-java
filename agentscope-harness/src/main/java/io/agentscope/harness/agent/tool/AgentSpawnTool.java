@@ -419,13 +419,10 @@ public class AgentSpawnTool implements AutoCloseable {
             timeoutManaged = true,
             description =
                     """
-                    Spawn an isolated subagent. Returns agent_key (copy verbatim to agent_send), \
-                    agent_id (type), and session_id (internal). Sync mode includes the reply; \
-                    async or timeout promotion includes task_id for task_output / wait_async_results. \
-                    task_id is NOT agent_key. Set reusable=true for follow-ups or to spawn without a task. \
-                    Set reusable=false for a one-shot task that closes when it finishes. \
-                    The child does not see your conversation; provide a self-contained task. \
-                    A persistent local agent retains its history. Do not rephrase a denied request to bypass permissions.\
+                    Spawn an isolated subagent. Persistent local agents retain their history. \
+                    Returns agent_key (copy verbatim to agent_send), agent_id and internal session_id. \
+                    Sync returns the reply. For async or timeout promotion use task_id, never agent_key, \
+                    with task_output or wait_async_results. Never rephrase a denied request to bypass permissions.\
                     """)
     public Mono<ToolResultBlock> agentSpawn(
             RuntimeContext runtimeContext,
@@ -434,39 +431,33 @@ public class AgentSpawnTool implements AutoCloseable {
                     String agentId,
             @ToolParam(
                             name = "task",
-                            description = "Task or prompt to send to the spawned agent",
+                            description =
+                                    "Self-contained task. The child cannot see this conversation.",
                             required = false)
                     String task,
             @ToolParam(
                             name = "reusable",
                             description =
-                                    "Whether this subagent remains addressable by agent_send"
-                                            + " after the initial task. false closes it when the"
-                                            + " task reaches a terminal state.")
+                                    "True for follow-ups, no task, labels, persistence or user"
+                                            + " exposure. False closes after one task.")
                     boolean reusable,
             @ToolParam(
                             name = "label",
-                            description =
-                                    "Optional human-readable label for referencing via agent_send",
+                            description = "Human-readable label for agent_send.",
                             required = false)
                     String label,
             @ToolParam(
                             name = "timeout_seconds",
                             description =
-                                    """
-                                    Max seconds to wait for the task result. 0=fire-and-forget, \
-                                    returns task_id. Default: 30. Max: 600.\
-                                    """,
+                                    "Wait seconds (default 30, max 600). 0 returns task_id"
+                                            + " immediately.",
                             required = false)
                     Integer timeoutSeconds,
             @ToolParam(
                             name = "expose_to_user",
                             description =
-                                    """
-                                    When true, the spawned subagent becomes directly addressable \
-                                    by the user via a thread_id handle. Returns thread_id in the \
-                                    response. Requires a gateway bridge to be configured.\
-                                    """,
+                                    "Return thread_id for direct user access. Requires a gateway"
+                                            + " bridge.",
                             required = false)
                     Boolean exposeToUser,
             @ToolParam(

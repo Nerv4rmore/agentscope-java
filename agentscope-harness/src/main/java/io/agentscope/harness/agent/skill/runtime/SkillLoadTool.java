@@ -115,8 +115,7 @@ public final class SkillLoadTool implements AgentTool {
 
     @Override
     public String getDescription() {
-        return "Read a skill's full instructions/resource using skillId and path; or discover"
-                + " visible skills using query (empty lists all) and offset.";
+        return "Load a skill file by skillId and path, or discover skills by query and offset.";
     }
 
     @Override
@@ -136,8 +135,7 @@ public final class SkillLoadTool implements AgentTool {
                             "type",
                             "string",
                             "description",
-                            "Unique skill identifier listed in the current <available_skills>"
-                                    + " block.");
+                            "Exact <skill-id> from <available_skills>.");
         }
         return Map.of(
                 "type", "object",
@@ -150,18 +148,15 @@ public final class SkillLoadTool implements AgentTool {
                                         "type",
                                         "string",
                                         "description",
-                                        "Exact file path relative to the skill root: 'SKILL.md'"
-                                                + " for instructions, or a referenced resource"
-                                                + " such as 'references/guide.md' or"
-                                                + " 'scripts/run.py'."),
+                                        "SKILL.md for instructions or exact resource path relative"
+                                                + " to the skill root."),
                                 "query",
                                 Map.of(
                                         "type",
                                         "string",
                                         "description",
-                                        "Discovery mode: case-insensitive name, ID or description"
-                                                + " match; empty lists all visible skills. Omit"
-                                                + " skillId/path."),
+                                        "Case-insensitive name, ID or description substring. Empty"
+                                                + " lists all visible skills. Omit skillId/path."),
                                 "offset",
                                 Map.of(
                                         "type",
@@ -169,8 +164,7 @@ public final class SkillLoadTool implements AgentTool {
                                         "minimum",
                                         0,
                                         "description",
-                                        "Discovery page offset from the previous response; default"
-                                                + " 0.")),
+                                        "Next query offset from results (default 0).")),
                 "required", List.of());
     }
 

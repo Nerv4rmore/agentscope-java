@@ -44,9 +44,7 @@ public final class ToolSearchTool extends ToolBase {
         super(
                 ToolBase.builder()
                         .name(NAME)
-                        .description(
-                                "Search for tools by capability. Discover tools before calling"
-                                        + " them.")
+                        .description("Discover missing tools by capability.")
                         .inputSchema(
                                 Map.of(
                                         "type",
@@ -58,7 +56,7 @@ public final class ToolSearchTool extends ToolBase {
                                                                 "type",
                                                                 "string",
                                                                 "description",
-                                                                "The capability to find"),
+                                                                "Tool ID or keywords"),
                                                 "limit",
                                                         Map.of(
                                                                 "type",

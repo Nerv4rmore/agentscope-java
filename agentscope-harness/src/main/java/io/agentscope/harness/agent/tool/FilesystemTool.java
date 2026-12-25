@@ -226,37 +226,34 @@ public class FilesystemTool {
             evictable = false,
             prunable = false,
             description =
-                    "Read a file's content. Binary files come back base64-encoded. Paginate large"
-                        + " files with offset (0-indexed start line) and limit (max lines). Output"
-                        + " is also bounded by max_chars (Unicode code points). Continue with"
-                        + " char_offset, keeping path, offset and limit unchanged, instead of"
-                        + " reading everything at once; before editing, read the target region with"
-                        + " enough surrounding context so your edit matches the current content.")
+                    "Read file content (binary as base64). Page large files by line range. After"
+                            + " max_chars truncation continue with char_offset and unchanged path,"
+                            + " offset and limit. Before editing read the target and surrounding"
+                            + " context.")
     public ToolResultBlock readFile(
             RuntimeContext runtimeContext,
             @ToolParam(name = "path", description = "File path to read") String path,
             @ToolParam(
                             name = "offset",
-                            description = "Start line (0-indexed). Default: 0 (from beginning)",
+                            description = "Start line (0-indexed, default 0)",
                             required = false)
                     Integer offset,
             @ToolParam(
                             name = "limit",
-                            description = "Max lines to return. Default: 0 (all lines)",
+                            description = "Line limit (default 0 for all)",
                             required = false)
                     Integer limit,
             @ToolParam(
                             name = "char_offset",
                             description =
-                                    "Unicode code point offset within the selected line range."
-                                            + " Default: 0",
+                                    "Unicode code point offset within selected lines (default 0)",
                             required = false)
                     Integer charOffset,
             @ToolParam(
                             name = "max_chars",
                             description =
-                                    "Maximum Unicode code points per page. Default: 16000; clamped"
-                                        + " to the application-configured maximum (default: 32000)",
+                                    "Unicode code points per page (default 16000), capped by"
+                                            + " configuration (default 32000).",
                             required = false)
                     Integer maxChars) {
         int start = charOffset != null ? charOffset : 0;
