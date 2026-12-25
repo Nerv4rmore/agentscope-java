@@ -23,7 +23,7 @@ public final class SandboxWorkspaceRoot {
     private SandboxWorkspaceRoot() {}
 
     /**
-     * Returns the active sandbox's root, or the configured fallback before acquisition.
+     * Returns the active sandbox's root, or the per-call workspace before lazy acquisition.
      * Restored sandbox state takes precedence over new-call configuration.
      *
      * @param context current call context, or null before acquisition
@@ -37,14 +37,21 @@ public final class SandboxWorkspaceRoot {
             throw new SandboxException.SandboxConfigurationException(
                     "Sandbox acquisition has been released for this call");
         }
-        Sandbox active = acquired != null
-                ? acquired.getSandbox()
-                : SandboxBackedFilesystem.currentSandbox(context);
+        Sandbox active =
+                acquired != null
+                        ? acquired.getSandbox()
+                        : SandboxBackedFilesystem.currentSandbox(context);
         if (active != null) {
             SandboxState state = active.getState();
             WorkspaceSpec spec = state != null ? state.getWorkspaceSpec() : null;
             if (spec != null && spec.getRoot() != null && !spec.getRoot().isBlank()) {
                 return spec.getRoot();
+            }
+        } else if (context != null) {
+            // File tools normalize their first path before the filesystem acquires the sandbox.
+            String callRoot = context.get(SandboxManager.CALL_WORKSPACE_ROOT_KEY, String.class);
+            if (callRoot != null && !callRoot.isBlank()) {
+                return callRoot;
             }
         }
         return fallback;

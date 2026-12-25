@@ -29,7 +29,6 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
-
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.CompositeFilesystem;
@@ -47,10 +46,6 @@ import io.agentscope.harness.agent.filesystem.sandbox.BaseSandboxFilesystem;
 import io.agentscope.harness.agent.filesystem.sandbox.SandboxBackedFilesystem;
 import io.agentscope.harness.agent.subagent.task.TaskRecord;
 import io.agentscope.harness.agent.subagent.task.TaskStatus;
-
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -74,6 +69,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 import java.util.stream.Stream;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Stateless accessor for workspace content using a two-layer read architecture.
@@ -321,9 +318,12 @@ public class WorkspaceManager implements AutoCloseable {
         if (normalized.isEmpty()) {
             return "";
         }
-        if (memoryFilesRouteToLiveSandbox(normalized)) {
+        SandboxBackedFilesystem sandbox = liveSandboxFor(normalized);
+        if (sandbox != null) {
             Path hostPath = resolveRuntimeDataPath(rc, normalized);
-            if (!Files.isRegularFile(hostPath)) {
+            // A migration warning must never acquire a lease, start a sandbox or project skills.
+            // Only inspect a legacy copy if this call already has a live sandbox.
+            if (!Files.isRegularFile(hostPath) && sandbox.getSandbox(rc) != null) {
                 warnWhenSandboxLayerStillHolds(rc, normalized, hostPath);
             }
             return readFileQuietly(hostPath);
@@ -691,11 +691,15 @@ public class WorkspaceManager implements AutoCloseable {
     }
 
     private boolean isLiveSandboxServingPath(String relPath) {
+        return liveSandboxFor(relPath) != null;
+    }
+
+    private SandboxBackedFilesystem liveSandboxFor(String relPath) {
         AbstractFilesystem fs = this.filesystem;
         if (fs instanceof RoutedSandboxFilesystem routed) {
             fs = routed.backendFor(relPath);
         }
-        return fs instanceof SandboxBackedFilesystem;
+        return fs instanceof SandboxBackedFilesystem sandbox ? sandbox : null;
     }
 
     /**
