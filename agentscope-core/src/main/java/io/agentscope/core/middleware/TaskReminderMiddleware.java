@@ -57,13 +57,11 @@ public class TaskReminderMiddleware implements MiddlewareBase {
             """
 
             ## Task List
-            You have a `todo_write` tool that maintains a structured task list for this session.
-            Use it for multi-step work: capture the plan as todos, keep exactly one task
-            `in_progress`, and update the whole list as you make progress. Your current list (if
-            any) is available from your latest `todo_write` call or a `<TASK_STATE>`
-            projection. Use the latest state, not older statuses. These are agent-maintained progress
-            records, not independent evidence of successful verification.
-            Never infer task acceptance from all todos being completed.\
+            Use `todo_write` for requested tracking, independent deliverables or complex milestones.
+            A routine workflow needs no new checklist, regardless of tool count. Maintain active
+            plans using the latest `todo_write` or `<TASK_STATE>`. Update the whole list at each
+            transition with exactly one task `in_progress` while work remains. Completed todos
+            alone never prove verification or acceptance.\
             """;
 
     private static final String REQUIREMENTS_GROUNDING =

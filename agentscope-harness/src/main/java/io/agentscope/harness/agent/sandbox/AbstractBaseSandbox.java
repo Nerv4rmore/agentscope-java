@@ -415,7 +415,7 @@ public abstract class AbstractBaseSandbox implements Sandbox {
      * @throws Exception when a manifest path is invalid or deletion fails
      */
     protected void doDeleteWorkspacePaths(List<String> relativePaths) throws Exception {
-        String root = getWorkspaceRoot();
+        String root = getWorkspaceProjectionRoot();
         for (String path : relativePaths) {
             requireSafeProjectedPath(path);
         }
@@ -495,7 +495,7 @@ public abstract class AbstractBaseSandbox implements Sandbox {
      * @throws IllegalStateException when the path could target anything outside the
      *     projected file set
      */
-    private static void requireSafeProjectedPath(String path) {
+    protected void requireSafeProjectedPath(String path) {
         if (path == null
                 || path.isBlank()
                 || path.startsWith("/")
@@ -517,6 +517,27 @@ public abstract class AbstractBaseSandbox implements Sandbox {
      */
     private static String shellQuote(String value) {
         return "'" + value.replace("'", "'\\''") + "'";
+    }
+
+    /** Projection targets may be shared across working directories of the same owner. */
+    protected String getWorkspaceProjectionRoot() {
+        return getWorkspaceRoot();
+    }
+
+    /** A replacement backend may have an empty projection even when its root exists. */
+    protected boolean canReuseWorkspaceProjection() {
+        return true;
+    }
+
+    /**
+     * Transfer the current files after revocations. Backends supporting a live target
+     * comparison may omit identical files unless a full rebuild is required.
+     */
+    protected void doApplyWorkspaceProjection(
+            WorkspaceProjectionApplier.ProjectionPlan plan, boolean rebuild) throws Exception {
+        try (InputStream archive = new ByteArrayInputStream(plan.archive())) {
+            doHydrateWorkspace(archive);
+        }
     }
 
     /**
@@ -545,8 +566,15 @@ public abstract class AbstractBaseSandbox implements Sandbox {
      */
     private void applyWorkspaceProjectionIfChanged(
             WorkspaceSpec spec, boolean force, boolean freshInitialization) throws Exception {
-        WorkspaceProjectionApplier.ProjectionPayload payload =
-                WorkspaceProjectionApplier.build(spec);
+        long started = System.nanoTime();
+        WorkspaceProjectionApplier.ProjectionPlan payload =
+                WorkspaceProjectionApplier.prepare(spec);
+        if (payload != null) {
+            log.debug(
+                    "[sandbox] Projection scan: files={}, elapsedMs={}",
+                    payload.paths().size(),
+                    (System.nanoTime() - started) / 1_000_000);
+        }
         String currentHash = payload != null ? payload.hash() : null;
         String storedHash = state.getWorkspaceProjectionHash();
         boolean managed = WorkspaceProjectionApplier.isAuthorizationManaged(spec);
@@ -558,7 +586,8 @@ public abstract class AbstractBaseSandbox implements Sandbox {
         // and must be rebuilt, not skipped.
         if (!freshInitialization
                 && Objects.equals(currentHash, storedHash)
-                && !(managed && (manifest == null || force))) {
+                && !(managed && (manifest == null || force))
+                && canReuseWorkspaceProjection()) {
             log.debug("[sandbox] Workspace projection unchanged, skipping");
             return;
         }
@@ -571,16 +600,14 @@ public abstract class AbstractBaseSandbox implements Sandbox {
             if (payload == null) {
                 return;
             }
-            if (payload.fileCount() > 0) {
-                try (InputStream archive = new ByteArrayInputStream(payload.tarBytes())) {
-                    doHydrateWorkspace(archive);
-                }
+            if (!payload.paths().isEmpty()) {
+                doApplyWorkspaceProjection(payload, force);
             }
             state.setWorkspaceProjectionHash(currentHash);
             state.setProjectedWorkspacePaths(null);
             log.debug(
                     "[sandbox] Workspace projection applied (unmanaged): files={}",
-                    payload.fileCount());
+                    payload.paths().size());
             return;
         }
         // Managed path. Without a trusted manifest the workspace's projected content is
@@ -615,10 +642,8 @@ public abstract class AbstractBaseSandbox implements Sandbox {
                 doDeleteWorkspacePaths(stale);
             }
         }
-        if (payload != null && payload.fileCount() > 0) {
-            try (InputStream archive = new ByteArrayInputStream(payload.tarBytes())) {
-                doHydrateWorkspace(archive);
-            }
+        if (payload != null && !currentPaths.isEmpty()) {
+            doApplyWorkspaceProjection(payload, manifest == null || force);
         }
         state.setWorkspaceProjectionHash(currentHash);
         state.setProjectedWorkspacePaths(currentPaths);
@@ -649,7 +674,7 @@ public abstract class AbstractBaseSandbox implements Sandbox {
         for (String root : revokeRoots) {
             requireSafeProjectedPath(root);
         }
-        String workspaceRoot = getWorkspaceRoot();
+        String workspaceRoot = getWorkspaceProjectionRoot();
         for (int from = 0; from < revokeRoots.size(); from += DELETE_CHUNK_SIZE) {
             List<String> chunk =
                     revokeRoots.subList(

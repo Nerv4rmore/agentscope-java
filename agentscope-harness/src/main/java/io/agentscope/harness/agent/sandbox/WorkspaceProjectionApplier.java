@@ -27,9 +27,11 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HexFormat;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -99,6 +101,15 @@ public final class WorkspaceProjectionApplier {
      * Builds projection payload from all {@link WorkspaceProjectionEntry} items in the spec.
      */
     public static ProjectionPayload build(WorkspaceSpec spec) throws Exception {
+        ProjectionPlan plan = prepare(spec);
+        return plan == null
+                ? null
+                : new ProjectionPayload(
+                        plan.hash(), plan.archive(), plan.paths().size(), plan.paths());
+    }
+
+    /** Capture one consistent view. Avoid creating a tar until the backend needs one. */
+    static ProjectionPlan prepare(WorkspaceSpec spec) throws Exception {
         if (spec == null || spec.getEntries().isEmpty()) {
             return null;
         }
@@ -113,45 +124,87 @@ public final class WorkspaceProjectionApplier {
         ordered.sort(Comparator.comparing(Map.Entry::getKey));
 
         MessageDigest digest = MessageDigest.getInstance("SHA-256");
-        ByteArrayOutputStream baos = new ByteArrayOutputStream();
-        // Pin entry names to UTF-8: the platform default mangles non-ASCII names wherever
-        // it is not UTF-8 (JDK 17 on Windows follows the OS locale — cp1252 runners
-        // %U-escape CJK names), so the hydrated file would land under a different name
-        // than the revocation manifest records. UTF-8 also matches the reader side
-        // (WorkspaceArchiveExtractor) and container-side tar of every backend.
-        try (TarArchiveOutputStream tar =
-                new TarArchiveOutputStream(baos, StandardCharsets.UTF_8.name())) {
-            tar.setLongFileMode(TarArchiveOutputStream.LONGFILE_POSIX);
-            for (Map.Entry<String, Path> file : ordered) {
-                String rel = file.getKey();
-                Path src = file.getValue();
-                byte[] content = Files.readAllBytes(src);
-                // The backend extracts the payload with tar, so this is the permission the
-                // file ends up with inside the sandbox: a 0755 script has to arrive
-                // executable, otherwise ./run.sh fails with "Permission denied".
-                int mode = TarFileModes.modeOf(src);
+        List<SourceFile> sources = new ArrayList<>(ordered.size());
+        for (Map.Entry<String, Path> file : ordered) {
+            String rel = file.getKey();
+            Path src = file.getValue();
+            byte[] content = Files.readAllBytes(src);
+            int mode = TarFileModes.modeOf(src);
+            // Preserve the persisted hash format, including permission-only changes.
+            digest.update(rel.getBytes(StandardCharsets.UTF_8));
+            digest.update((byte) 0);
+            digest.update((byte) (mode >>> 8));
+            digest.update((byte) mode);
+            digest.update(content);
+            sources.add(new SourceFile(rel, mode, content));
+        }
+        return new ProjectionPlan(HexFormat.of().formatHex(digest.digest()), sources);
+    }
 
-                digest.update(rel.getBytes(StandardCharsets.UTF_8));
-                digest.update((byte) 0);
-                // The mode takes part in the hash: a chmod that leaves the bytes alone must
-                // still re-project, or the sandbox keeps serving the previous permissions.
-                digest.update((byte) (mode >>> 8));
-                digest.update((byte) mode);
-                digest.update(content);
+    private record SourceFile(String path, int mode, byte[] bytes) {}
 
-                TarArchiveEntry entry = new TarArchiveEntry(rel);
-                entry.setMode(mode);
-                entry.setSize(content.length);
-                tar.putArchiveEntry(entry);
-                tar.write(content);
-                tar.closeArchiveEntry();
-            }
-            tar.finish();
+    /** A projected file's relative path, POSIX permissions, byte count and content digest. */
+    public record Fingerprint(String path, int mode, long size, String sha256) {}
+
+    /** Request-scoped projection. The digest, backend comparison and archive use the same bytes. */
+    public static final class ProjectionPlan {
+        private final String hash;
+        private final List<SourceFile> sources;
+        private final List<String> paths;
+
+        private ProjectionPlan(String hash, List<SourceFile> sources) {
+            this.hash = hash;
+            this.sources = sources;
+            this.paths = sources.stream().map(SourceFile::path).toList();
         }
 
-        String hash = bytesToHex(digest.digest());
-        List<String> paths = ordered.stream().map(Map.Entry::getKey).toList();
-        return new ProjectionPayload(hash, baos.toByteArray(), ordered.size(), paths);
+        public String hash() {
+            return hash;
+        }
+
+        public List<String> paths() {
+            return paths;
+        }
+
+        /** Compute per-file hashes only for backends which need a differential transfer. */
+        public List<Fingerprint> fingerprints() throws NoSuchAlgorithmException {
+            MessageDigest sha = MessageDigest.getInstance("SHA-256");
+            List<Fingerprint> result = new ArrayList<>(sources.size());
+            for (SourceFile file : sources) {
+                result.add(
+                        new Fingerprint(
+                                file.path(),
+                                file.mode(),
+                                file.bytes().length,
+                                HexFormat.of().formatHex(sha.digest(file.bytes()))));
+            }
+            return List.copyOf(result);
+        }
+
+        public byte[] archive() throws IOException {
+            return archive(null);
+        }
+
+        /** Only source entries can be written. A backend response cannot add paths to the tar. */
+        public byte[] archive(Set<String> selected) throws IOException {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            // Always use UTF-8 so non-ASCII names match the revocation manifest on every host.
+            try (TarArchiveOutputStream tar =
+                    new TarArchiveOutputStream(baos, StandardCharsets.UTF_8.name())) {
+                tar.setLongFileMode(TarArchiveOutputStream.LONGFILE_POSIX);
+                for (SourceFile file : sources) {
+                    if (selected != null && !selected.contains(file.path())) continue;
+                    TarArchiveEntry entry = new TarArchiveEntry(file.path());
+                    entry.setMode(file.mode());
+                    entry.setSize(file.bytes().length);
+                    tar.putArchiveEntry(entry);
+                    tar.write(file.bytes());
+                    tar.closeArchiveEntry();
+                }
+                tar.finish();
+            }
+            return baos.toByteArray();
+        }
     }
 
     /**
@@ -329,14 +382,6 @@ public final class WorkspaceProjectionApplier {
 
     private static String normalizePath(String path) {
         return path.replace('\\', '/');
-    }
-
-    private static String bytesToHex(byte[] bytes) {
-        StringBuilder sb = new StringBuilder(bytes.length * 2);
-        for (byte b : bytes) {
-            sb.append(String.format("%02x", b));
-        }
-        return sb.toString();
     }
 
     /**

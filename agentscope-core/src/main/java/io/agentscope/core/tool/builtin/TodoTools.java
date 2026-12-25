@@ -57,22 +57,11 @@ public class TodoTools {
 
     private static final String DESCRIPTION =
             """
-            Create and maintain a structured task list for the current session. Tracks progress,
-            organizes multi-step work, and surfaces status to the user. Pass the COMPLETE updated
-            list every call — this tool replaces the whole list (it does not merge).
-
-            ## When to use
-            Use proactively when:
-            - The task needs 3+ distinct steps or actions
-            - The work is non-trivial and benefits from planning
-            - The user gives multiple tasks (numbered or comma-separated) or asks for a todo list
-            - New instructions arrive — capture them as todos
-            - You start a task — mark it in_progress (only one at a time) before working
-            - You finish a task — mark it completed and add any follow-ups you discovered
-
-            ## When NOT to use
-            Skip when the work is a single straightforward step (<3 trivial steps), or the request
-            is purely informational/conversational, or tracking adds no value.
+            Replace the session's task list. Pass the COMPLETE updated list every call.
+            Track explicit user requests for a checklist, independent deliverables, complex
+            milestones and coordinated work. Maintain existing plans as requirements change.
+            Skip a new list for a routine workflow such as generating, checking and delivering
+            one file. Count meaningful milestones, never individual tool calls.
 
             ## States
             - pending     — not started
@@ -80,7 +69,7 @@ public class TodoTools {
             - completed   — finished successfully
 
             ## Rules
-            - Update status in real time; do not batch completions.
+            - Update on real transitions. Combine a verified completion and the next start.
             - Mark completed only after the work is actually done, including any required
               verification — never based on intent.
             - Keep exactly one task in_progress while work remains.
