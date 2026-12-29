@@ -27,10 +27,10 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -43,7 +43,14 @@ public final class LocalJournalStorage implements AtomicJournalStorage {
     private static final String TEMP_SUFFIX = ".tmp";
 
     private static final String LOCK_SUFFIX = ".lock";
-    private static final ConcurrentHashMap<Path, ReentrantLock> LOCKS = new ConcurrentHashMap<>();
+    // All instances must serialize the same path before taking its OS lock. Fixed stripes
+    // avoid retaining a path and lock for every immutable commit and blob ever written.
+    private static final ReentrantLock[] LOCK_STRIPES = new ReentrantLock[256];
+
+    static {
+        Arrays.setAll(LOCK_STRIPES, i -> new ReentrantLock());
+    }
+
     private final Path root;
     private final AtomicJournalStorage transactionalStorage;
 
@@ -139,7 +146,7 @@ public final class LocalJournalStorage implements AtomicJournalStorage {
         if (transactionalStorage != null)
             return transactionalStorage.compareAndSet(key, expected, bytes);
         Path lockPath = target.resolveSibling(target.getFileName() + LOCK_SUFFIX);
-        ReentrantLock local = LOCKS.computeIfAbsent(lockPath, ignored -> new ReentrantLock());
+        ReentrantLock local = LOCK_STRIPES[Math.floorMod(lockPath.hashCode(), LOCK_STRIPES.length)];
         local.lock();
         try {
             var missing = new ArrayList<Path>();
